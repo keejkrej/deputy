@@ -1,0 +1,8 @@
+name: gmail-labeled
+description: Triage messages the owner has selected with a Gmail label.
+on:
+  source: gmail
+  type: message.labeled
+deliver: { batch: 15 }
+notify: once
+prompt: gmail-labeled.md

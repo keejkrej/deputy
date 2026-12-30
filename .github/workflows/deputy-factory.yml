@@ -1,0 +1,52 @@
+name: Deputy cloud factory
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      self_test:
+        description: Check identity and run the offline suite without claiming work or opening a PR
+        type: boolean
+        default: true
+
+concurrency:
+  group: deputy-factory-main
+  cancel-in-progress: false
+
+jobs:
+  factory:
+    if: >-
+      github.repository == 'keejkrej/deputy' &&
+      github.repository_id == '1517878870' && github.repository_owner_id == '86006170' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /deputy/
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Claim, implement, test offline and request independent review
+        id: work
+        working-directory: deputy
+        env:
+          DEPUTY_FACTORY_URL: ${{ secrets.DEPUTY_FACTORY_URL }}
+          SELF_TEST: ${{ inputs.self_test }}
+        run: node scripts/cloud-factory/run.mjs
+      - name: Publish reviewed draft
+        if: steps.work.outputs.approved == 'true' && !inputs.self_test
+        working-directory: deputy
+        env:
+          DEPUTY_FACTORY_URL: ${{ secrets.DEPUTY_FACTORY_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud-factory/run.mjs publish

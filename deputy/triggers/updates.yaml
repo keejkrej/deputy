@@ -1,0 +1,9 @@
+name: updates
+description: Substantive information and progress reports.
+on:
+  source: [whatsapp, beeper]
+  type: message.received
+match: { field: classification, equals: updates }
+deliver: { batch: 15 }
+notify: silent
+prompt: messages.md

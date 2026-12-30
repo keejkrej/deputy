@@ -1,0 +1,15 @@
+.expo/
+dist/
+node_modules/
+ios/
+android/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.pass
+*.p8
+*.p12
+*.key
+*.mobileprovision
+metro.log

@@ -1,0 +1,12 @@
+.env*
+!.env.example
+memory-snapshot/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.pem
+*.key
+.DS_Store
+/deputy/scripts/release.json
+/deputy/scripts/release-built.json

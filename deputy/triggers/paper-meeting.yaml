@@ -1,0 +1,26 @@
+# Follow up on a paper meeting as soon as the calendar reports it ended.
+#
+# Matching data that must not live in git comes from environment variables, read when the agent
+# loads (unset or empty: that clause is off):
+#   PAPER_MEETING_TITLE_REGEX  overrides the title regex below; a leading (?i) means case-insensitive.
+#   PAPER_MEETING_ATTENDEES    comma-separated attendee emails (co-authors); any one present matches.
+name: paper-meeting
+description: A paper, draft or manuscript meeting just ended.
+on:
+  source: calendar
+  type: event.ended
+match:
+  any:
+    - field: subject
+      regex: { env: PAPER_MEETING_TITLE_REGEX, default: "(?i)\\b(paper|draft|manuscript)s?\\b" }
+    - field: data.attendee_emails
+      in: { env: PAPER_MEETING_ATTENDEES }
+      ignoreCase: true
+enrich: [memory_lookup]
+deliver: immediate
+notify: once
+# Leave room for notes or a transcript supplied with the event.
+render:
+  max_string_chars: 125000
+  budget_chars: 160000
+prompt: paper-meeting.md

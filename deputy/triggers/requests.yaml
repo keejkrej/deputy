@@ -1,0 +1,9 @@
+name: requests
+description: Questions and action requests, including group requests that may be for someone else.
+on:
+  source: [whatsapp, beeper]
+  type: message.received
+match: { field: classification, equals: requests }
+deliver: { batch: 15 }
+notify: silent
+prompt: messages.md

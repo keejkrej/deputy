@@ -1,0 +1,12 @@
+name: slack-message
+description: A direct text message to the Deputy Slack app.
+on:
+  source: slack
+  type: message.im
+deliver: immediate
+notify: once
+enrich: [memory_lookup]
+render:
+  max_string_chars: 40000
+  budget_chars: 250000
+prompt: slack-message.md

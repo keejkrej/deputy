@@ -1,0 +1,16 @@
+node_modules
+.env*
+!.env.example
+.eve
+.vercel
+.next
+.output
+.nitro
+dist
+.DS_Store
+*.tsbuildinfo
+memory-snapshot
+generated
+/apps/web/AGENTS.md
+
+/t3-connect/bundle/

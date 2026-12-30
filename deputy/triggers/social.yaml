@@ -1,0 +1,9 @@
+name: social
+description: Greetings, thanks and reactions.
+on:
+  source: [whatsapp, beeper]
+  type: message.received
+match: { field: classification, equals: social }
+deliver: { batch: 15 }
+notify: silent
+prompt: messages.md

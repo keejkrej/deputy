@@ -1,0 +1,9 @@
+name: review
+description: Messages with too little context for a reliable label.
+on:
+  source: [whatsapp, beeper]
+  type: message.received
+match: { field: classification, equals: review }
+deliver: { batch: 15 }
+notify: silent
+prompt: messages.md

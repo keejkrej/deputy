@@ -1,0 +1,11 @@
+# A task the owner (or a script) sends directly:
+#   curl -X POST $BASE/eve/v1/events/manual -H "authorization: Bearer $DEPUTY_INGEST_TOKEN_MANUAL" \
+#     -H 'content-type: application/json' -d '{"type":"task","text":"Upgrade eve in deputy/ and redeploy"}'
+name: manual-task
+description: A task sent straight to the deputy.
+on:
+  source: manual
+deliver: immediate
+notify: once
+enrich: [memory_lookup]
+prompt: manual-task.md

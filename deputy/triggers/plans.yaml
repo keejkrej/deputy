@@ -1,0 +1,9 @@
+name: plans
+description: Timing, meetings and logistics.
+on:
+  source: [whatsapp, beeper]
+  type: message.received
+match: { field: classification, equals: plans }
+deliver: { batch: 15 }
+notify: silent
+prompt: messages.md
