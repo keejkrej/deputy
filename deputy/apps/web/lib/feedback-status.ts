@@ -1,6 +1,7 @@
-import { cloudEnabled } from "../../../agent/lib/cloud-queue";
-import { listFactory } from "../../../agent/lib/factory";
+import { cloudDispatchMode } from "../../../agent/lib/cloud-queue";
+import { listFactoryPage } from "../../../agent/lib/factory";
 
-export async function feedbackStatus() {
-  return { items: await listFactory(50), enabled: cloudEnabled() };
+export async function feedbackStatus(before?: string) {
+  const dispatch = cloudDispatchMode();
+  return { ...await listFactoryPage(50, before), enabled: dispatch !== undefined, dispatch };
 }

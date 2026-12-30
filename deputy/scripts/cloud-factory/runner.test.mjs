@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { allowed, apply, select, stage } from "./sandbox.mjs";
 import { publish, StaleBase } from "./publish.mjs";
-import { endpoint, work } from "./run.mjs";
+import { endpoint, publishAndReport, work } from "./run.mjs";
 
 const id = "itm_0123456789abcdef";
 const base = "a".repeat(40);
@@ -81,11 +81,33 @@ test("tests and reviews the actual changes and requires both checks to pass", as
 
 test("reports a bounded stage on failure without leaking the underlying error", async t => {
   const calls = [];
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
   await rejects(work(rootFor(t), id, async step => {
     if (step.action === "plan") throw new Error("sensitive provider message");
     calls.push(step);
   }), /Work failed/);
   deepEqual(calls, [{ id, action: "failure", stage: "plan" }]);
+  deepEqual(logs, [["Cloud work stopped during plan"]]);
+});
+
+test("a lost acknowledgement retries the same receipt once without publishing again", async () => {
+  for (const lostReplies of [1, 2]) {
+    let drafts = 0;
+    const calls = [];
+    const result = publishAndReport({ id }, async () => {
+      drafts++;
+      return 42;
+    }, async payload => {
+      calls.push(payload);
+      if (calls.length <= lostReplies) throw new Error("Reply lost");
+    });
+    if (lostReplies === 1) await result;
+    else await rejects(result, /Reply lost/);
+    equal(drafts, 1);
+    const receipt = { action: "published", id, number: 42 };
+    deepEqual(calls, [receipt, receipt]);
+  }
 });
 
 test("publisher can only create a new branch and draft for the tested commit", async () => {

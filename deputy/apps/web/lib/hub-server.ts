@@ -41,7 +41,7 @@ function reply(body: unknown, status = 200) {
 }
 
 function invalid(status = 400) {
-  return reply({ error: "Invalid hub request." }, status);
+  return reply({ error: "Invalid hub request.", ...(status === 403 && { code: "unsupported" }) }, status);
 }
 
 function authorized(request: Request) {

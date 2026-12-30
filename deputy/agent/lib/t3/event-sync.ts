@@ -137,7 +137,7 @@ async function verify(
       item: fencedJson({ ...summarizeItem(item), reason: SETTLED, history: publicHistory(item).slice(-5) }),
     });
     // The same key survives retries and restarts, including a crash after a send but before ack.
-    const sessionId = await deps.startSession(item.address, prompt, { idempotencyKey: `t3-settled:${key}`, title: item.title });
+    const { sessionId } = await deps.startSession(item.address, prompt, { idempotencyKey: `t3-settled:${key}`, title: item.title });
     await updateItem(deps.store, item.id, { system: true, lastNudgeAt: now.toISOString(), ...(item.sessionId ? {} : { sessionId }) }, now);
     await deps.store.put(`dedupe/t3-${key}`, { at: now.toISOString() }, { ttlSeconds: DEDUPE_TTL_SECONDS });
     sent++;

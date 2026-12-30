@@ -28,6 +28,7 @@ beforeEach(async () => {
   vi.spyOn(stores, "getStore").mockReturnValue(store);
   vi.stubEnv("PUBLIC_BASE_URL", origin);
   vi.stubEnv("DEPUTY_CLOUD_FACTORY", "");
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", undefined);
   vi.stubEnv("DEPUTY_STORE_DIR", dir);
   vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "owner");
   vi.stubEnv("DEPUTY_RAILWAY_CLIENT_ID", "app");
@@ -118,6 +119,36 @@ it("restricts live updates to the owner, with no shared cache or external caller
   expect(Object.keys(queued.items[0].cloud).sort()).toEqual(["messages", "stage"]);
 });
 
+it("fetches one page of recent reports and accepts only a single Board cursor", async () => {
+  const cookie = ownerCookie(ownerAuth()!).split(";")[0];
+  const page = (params = "", session = cookie) => GET(new Request(origin + "/api/feedback/status" + params, {
+    headers: { cookie: session },
+  }));
+  for (const params of ["?other=1", "?before=", "?before=invalid", "?before=1.2&before=2.3", "?before=1.2&limit=1000"]) {
+    expect((await page(params, "")).status).toBe(403);
+    expect((await page(params)).status).toBe(400);
+  }
+  for (let i = 0; i < 51; i++) await submit({ ...report, title: `Report ${i}` });
+  const first = await (await page()).json();
+  expect(first.items).toHaveLength(50);
+  expect(first.items[0].title).toBe("Report 50");
+  expect(first.items.at(-1).title).toBe("Report 1");
+  expect(first.older).toMatch(/^\d+\.\d+$/);
+  const cursor = `?before=${encodeURIComponent(first.older)}`;
+  const older = await page(cursor);
+  expect(older.headers.get("cache-control")).toBe("private, no-store");
+  const last = await older.json();
+  expect(last).toStrictEqual({ items: [expect.objectContaining({ title: "Report 0" })], enabled: false });
+  await submit({ ...report, title: "Newer report" });
+  expect(await (await page(cursor)).json()).toEqual(last);
+  expect((await (await page()).json()).items[0].title).toBe("Newer report");
+  const { Feedback } = await vi.importActual<{ Feedback: ComponentType<typeof first> }>(
+    "../apps/web/app/dashboard/feedback.tsx",
+  );
+  expect(renderToStaticMarkup(createElement(Feedback, first))).toContain("Older feedback");
+  expect(renderToStaticMarkup(createElement(Feedback, { ...first, older: undefined }))).not.toContain("Older feedback");
+});
+
 it("requires the cloud submit button and distinguishes historical duplicates from active work", async () => {
   const cloud = { ...report, submitToCloud: true };
   expect((await submit(cloud)).status).toBe(412);
@@ -131,6 +162,32 @@ it("requires the cloud submit button and distinguishes historical duplicates fro
   expect(await (await submit(cloud)).json()).toEqual({ status: "unqueued", canQueue: false });
   expect((await submit({ ...cloud, title: "Fresh report" })).status).toBe(204);
   expect((await listFactory()).find(item => item.title === "Fresh report")?.cloud?.stage).toBe("queued");
+});
+
+it("discloses paused and triage-only dispatch while retaining explicit cloud submission", async () => {
+  vi.stubEnv("DEPUTY_CLOUD_FACTORY", "1");
+  await submit(report);
+  const cookie = ownerCookie(ownerAuth()!).split(";")[0];
+  const { Feedback } = await vi.importActual<{ Feedback: ComponentType }>("../apps/web/app/dashboard/feedback.tsx");
+  for (const mode of ["paused", "unexpected", "triage", "active"]) {
+    vi.stubEnv("DEPUTY_FACTORY_DISPATCH", mode);
+    const snapshot = await (await GET(new Request(origin + "/api/feedback/status", { headers: { cookie } }))).json();
+    expect(snapshot).toMatchObject({ enabled: true, dispatch: mode === "unexpected" ? "paused" : mode });
+    const html = renderToStaticMarkup(createElement(Feedback, snapshot));
+    expect(html).toContain("Save only");
+    expect(html).toContain("Submit to cloud");
+    expect(html).toContain("paid model");
+    if (mode === "active") {
+      expect(html).toContain("every 10 minutes");
+      expect(html).toContain("Run in cloud");
+    } else {
+      expect(html).toContain(mode === "triage" ? "Only triage is active" : "Cloud submissions stay queued");
+      expect(html).toContain("Queue for cloud");
+      expect(html).not.toContain("every 10 minutes");
+      expect(html).not.toContain("Run in cloud");
+    }
+  }
+  expect((await listFactory())[0].cloud).toBeUndefined();
 });
 
 it("shows actual handoffs, safe draft links and only available actions", async () => {

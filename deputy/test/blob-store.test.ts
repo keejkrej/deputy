@@ -37,6 +37,17 @@ describe("Vercel Blob store", () => {
     expect(blob.put).toHaveBeenLastCalledWith("deputy/items/x.json", expect.any(String), expect.objectContaining({ allowOverwrite: true, ifMatch: "etag-1" }));
   });
 
+  it("acknowledges only the selected ETag, ignoring an already replaced or missing record", async () => {
+    const store = blobStore();
+    blob.del.mockRejectedValueOnce(new blob.BlobPreconditionFailedError("changed"))
+      .mockRejectedValueOnce(new blob.BlobNotFoundError("gone"))
+      .mockRejectedValueOnce(new Error("offline"));
+    await store.delete("queue/digest/x", { ifVersion: "selected" });
+    expect(blob.del).toHaveBeenCalledWith("deputy/queue/digest/x.json", { ifMatch: "selected" });
+    await store.delete("queue/digest/x", { ifVersion: "selected" });
+    await expect(store.delete("queue/digest/x", { ifVersion: "selected" })).rejects.toThrow("offline");
+  });
+
   it("turns precondition failures and existing creates into conflicts", async () => {
     blob.put.mockRejectedValueOnce(new blob.BlobPreconditionFailedError("stale"));
     await expect(blobStore().put("items/x", {}, { ifVersion: "old" })).rejects.toBeInstanceOf(StoreConflictError);

@@ -1,15 +1,18 @@
 "use client";
 
 import { ArrowUpRight, Cloud, Code2, GitPullRequest, ListChecks, MessageCircle, Plus, ScanSearch, Search, Sparkles } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import useSWR, { useSWRConfig } from "swr";
 import type { FactoryItem } from "../../../../agent/lib/factory";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { expireIfUnauthorized } from "../../lib/owner-client";
 import { time } from "./time";
 
-type Snapshot = { items: FactoryItem[]; enabled: boolean };
+type Snapshot = { items: FactoryItem[]; enabled: boolean; older?: string; dispatch?: "active" | "paused" | "triage" };
 type Run = NonNullable<FactoryItem["cloud"]>;
+const latest = "/api/feedback/status";
 
 const stages = {
   open: "Open", proposed: "Proposed", working: "In progress", attention: "Needs your input",
@@ -27,6 +30,7 @@ async function submitFeedback(body: object): Promise<{ status: number; canQueue?
     const response = await fetch("/api/feedback", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error",
     });
+    if (expireIfUnauthorized(response)) return { status: 403 };
     if (response.status === 200) {
       const result = await response.json();
       if (result.status !== "unqueued") return { status: 503 };
@@ -59,7 +63,7 @@ function FeedbackForm({ enabled, onSaved, refresh }: {
     if (status === 204 || status === 200) {
       form.reset();
       if (status === 200) onSaved(canQueue
-        ? "Already on your board. Choose Run in cloud or Retry in cloud on the existing report."
+        ? "Already on your board. Queue cloud work from the existing report."
         : "Already on your board. No new work was queued. Check the existing report for updates.");
       else onSaved(cloud ? "Queued for cloud triage." : "Saved to your board.");
     } else {
@@ -128,7 +132,9 @@ function AgentConversation({ run, expanded }: { run: Run; expanded: boolean }) {
   );
 }
 
-function FeedbackRow({ item, enabled, refresh }: { item: FactoryItem; enabled: boolean; refresh: () => void }) {
+function FeedbackRow({ item, enabled, limited, refresh }: {
+  item: FactoryItem; enabled: boolean; limited: boolean; refresh: () => void;
+}) {
   const { id, title, details, stage, links, createdAt, noteCount, notes, cloud } = item;
   const [queuing, setQueuing] = useState(false);
   const [error, setError] = useState("");
@@ -145,7 +151,7 @@ function FeedbackRow({ item, enabled, refresh }: { item: FactoryItem; enabled: b
     setQueuing(false);
     if (status !== 204) setError(status === 409 ? "This report can’t be queued right now. Check its status."
       : status === 403 ? "Sign in again to queue this report." : "Couldn’t confirm the request. Check the board before retrying.");
-    refresh();
+    if (status !== 403) refresh();
   }
   return (
     <li className="space-y-2 py-5">
@@ -172,7 +178,7 @@ function FeedbackRow({ item, enabled, refresh }: { item: FactoryItem; enabled: b
           T3 thread{links.length > 1 ? " " + (i + 1) : ""}<ArrowUpRight aria-hidden className="size-3.5" />
         </a>)}
         {canQueue && <Button size="sm" variant="secondary" onClick={queue} disabled={queuing}>
-          <Cloud aria-hidden />{queuing ? "Queuing…" : cloud ? "Retry in cloud" : "Run in cloud"}
+          <Cloud aria-hidden />{queuing ? "Queuing…" : limited ? "Queue for cloud" : cloud ? "Retry in cloud" : "Run in cloud"}
         </Button>}
         {!closed && (canPropose || stage !== "open" || draft) && <Button asChild size="sm" variant="ghost">
           <a href={`/#feedback-${canPropose ? "propose" : "check"}-${id}`}>
@@ -185,77 +191,87 @@ function FeedbackRow({ item, enabled, refresh }: { item: FactoryItem; enabled: b
   );
 }
 
-export function Feedback({ items, enabled }: Snapshot) {
-  const [board, setBoard] = useState({ items, enabled });
-  const [composing, setComposing] = useState(items.length === 0);
-  const [notice, setNotice] = useState("");
-  const [revision, setRevision] = useState(0);
-  const [stale, setStale] = useState(false);
-  const refresh = () => setRevision(value => value + 1);
+function watchPane(update: () => void) {
+  window.addEventListener("hashchange", update);
+  return () => window.removeEventListener("hashchange", update);
+}
 
-  useEffect(() => setBoard({ items, enabled }), [items, enabled]);
+async function readFeedback(url: string): Promise<Snapshot> {
+  const response = await fetch(url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(expireIfUnauthorized(response) ? "auth" : "unavailable");
+  return response.json();
+}
+
+export function Feedback(initial: Snapshot) {
+  // Dashboard panes stay mounted to keep their drafts. Only revalidate the visible page.
+  const active = useSyncExternalStore(watchPane, () => location.hash === "#feedback", () => false);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const before = cursors.at(-1);
+  const url = latest + (before ? "?before=" + encodeURIComponent(before) : "");
+  const { mutate: update } = useSWRConfig();
+  const { data: board, error, mutate } = useSWR(active ? url : null, readFeedback, {
+    refreshInterval: active ? 10_000 : 0, fallbackData: before ? undefined : initial,
+  });
+  const [composing, setComposing] = useState(initial.items.length === 0);
+  const [notice, setNotice] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+  const { enabled, dispatch } = board ?? initial;
+  const limited = dispatch === "paused" || dispatch === "triage";
+  const refresh = () => { void mutate(); };
+  const older = board?.older;
+  const lastInitial = useRef(initial.items);
   useEffect(() => {
-    // Dashboard tabs remain mounted to preserve drafts. Poll only the visible feedback tab.
-    const controller = new AbortController();
-    let loading = false;
-    async function update() {
-      if (loading || document.hidden || location.hash !== "#feedback") return;
-      loading = true;
-      try {
-        const response = await fetch("/api/feedback/status", {
-          cache: "no-store", redirect: "error", signal: controller.signal,
-        });
-        if (!response.ok) throw new Error();
-        const snapshot: Snapshot = await response.json();
-        if (!controller.signal.aborted) {
-          setBoard(snapshot);
-          setStale(false);
-        }
-      } catch {
-        if (!controller.signal.aborted) setStale(true);
-      } finally {
-        loading = false;
-      }
-    }
-    void update();
-    const timer = window.setInterval(update, 10_000);
-    document.addEventListener("visibilitychange", update);
-    window.addEventListener("hashchange", update);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", update);
-      window.removeEventListener("hashchange", update);
-    };
-  }, [revision, items]);
+    // The dashboard refresh button reloads server props. Also refresh the selected page.
+    if (lastInitial.current !== initial.items) void mutate();
+    lastInitial.current = initial.items;
+  }, [initial.items, mutate]);
+
+  function navigate(next: string[]) {
+    setCursors(next);
+    heading.current?.focus();
+    heading.current?.scrollIntoView({ block: "start" });
+  }
 
   return (
     <section className="mx-auto max-w-2xl">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-base font-semibold">Feedback board</h3>
+        <h3 ref={heading} tabIndex={-1} className="text-base font-semibold">Feedback board</h3>
         <Button size="sm" variant={composing ? "ghost" : "default"} aria-expanded={composing} aria-controls="new-feedback"
           onClick={() => { setComposing(!composing); setNotice(""); }}>
           {composing ? "Hide form" : <><Plus aria-hidden />New feedback</>}
         </Button>
       </div>
-      <p className="mt-2 text-foreground/70">{board.enabled
-        ? <>Deputy checks for cloud submissions every minute using your <a href="#models" className="underline underline-offset-2">paid model</a>.
-            GitHub runners check for fixes every 10 minutes, sometimes later.</>
-        : "Cloud work is off. New reports stay on the board."}</p>
+      <p className="mt-2 text-foreground/70">{!enabled ? "Cloud work is off. New reports stay on the board."
+        : dispatch === "paused" ? <>New cloud work is paused. Cloud submissions stay queued until triage resumes with your{" "}
+            <a href="#models" className="underline underline-offset-2">paid model</a>. Existing jobs can finish.</>
+        : <>Deputy checks for cloud submissions every minute using your <a href="#models" className="underline underline-offset-2">paid model</a>.{" "}
+            {dispatch === "triage" ? "Only triage is active. New coding jobs wait in the queue until GitHub runners resume."
+              : "GitHub runners check for fixes every 10 minutes, sometimes later."}</>}</p>
       <p className="mt-1 text-foreground/70">For T3, send the draft in chat and approve each action.</p>
       <div id="new-feedback" hidden={!composing} className="mt-4 border-y py-4">
-        <FeedbackForm enabled={board.enabled} refresh={refresh}
-          onSaved={message => { setComposing(false); setNotice(message); refresh(); }} />
+        <FeedbackForm enabled={enabled} refresh={refresh}
+          onSaved={message => {
+            setComposing(false);
+            setNotice(message);
+            void update(latest);
+            if (before) navigate([]);
+          }} />
       </div>
       {notice && <p role="status" className="mt-3 font-medium">{notice}</p>}
-      {stale && <p role="status" className="mt-2 text-destructive">Live updates interrupted. Retrying…</p>}
-      {!board.items.length && <p className="pt-5 text-foreground/65">Your feedback and agent conversations will appear here.</p>}
-      <ul className="mt-2 divide-y">
-        {board.items.map(item => <FeedbackRow key={item.id} item={item} enabled={board.enabled} refresh={refresh} />)}
-      </ul>
-      {board.items.length === 50 && <p className="text-foreground/70">
-        Showing the latest 50 items. <a className="underline underline-offset-4" href="/">Ask Deputy</a> about older feedback.
+      {error && <p role="status" className="mt-2 text-destructive">
+        Live updates interrupted. <button className="underline" onClick={refresh}>Try again</button>
       </p>}
+      {!board && !error && <p role="status" className="pt-5 text-foreground/65">Loading feedback…</p>}
+      {board?.items.length === 0 && <p className="pt-5 text-foreground/65">
+        {before ? "No older feedback on this page." : "Your feedback and agent conversations will appear here."}
+      </p>}
+      <ul className="mt-2 divide-y">
+        {board?.items.map(item => <FeedbackRow key={item.id} item={item} enabled={enabled} limited={limited} refresh={refresh} />)}
+      </ul>
+      {(before || older) && <nav aria-label="Feedback pages" className="flex flex-wrap items-center justify-between gap-2 border-t py-3">
+        {before && <Button variant="outline" size="sm" onClick={() => navigate(cursors.slice(0, -1))}>Newer feedback</Button>}
+        {older && <Button className="ml-auto" variant="outline" size="sm" onClick={() => navigate([...cursors, older])}>Older feedback</Button>}
+      </nav>}
     </section>
   );
 }

@@ -36,6 +36,9 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
+      - name: Test the trusted runner before claiming work
+        working-directory: deputy
+        run: npm run test:factory
       - name: Claim, implement, test offline and request independent review
         id: work
         working-directory: deputy

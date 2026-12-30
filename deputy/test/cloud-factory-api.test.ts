@@ -5,9 +5,10 @@ import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as models from "../agent/lib/cloud-models";
-import { cloudView, enqueueCloud, triageNext } from "../agent/lib/cloud-queue";
+import { cloudView, enqueueCloud, reconcileCloud, triageNext } from "../agent/lib/cloud-queue";
 import * as deputy from "../agent/lib/deputy-model";
-import { createFeedback } from "../agent/lib/factory-board";
+import { closeFeedbackBoard, createFeedback } from "../agent/lib/factory-board";
+import * as tasks from "../agent/lib/factory-tasks";
 import * as stores from "../agent/lib/store";
 import { POST } from "../apps/web/app/api/cloud-factory/route";
 import { proxy } from "../apps/web/proxy";
@@ -43,6 +44,7 @@ beforeEach(async () => {
   vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "owner");
   vi.stubEnv("DEPUTY_SESSION_SECRET", "s".repeat(32));
   vi.stubEnv("DEPUTY_CLOUD_FACTORY", "1");
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", undefined);
   store = stores.sqliteStore(root);
   vi.spyOn(stores, "getStore").mockReturnValue(store);
   vi.stubGlobal("fetch", async (input: string) => {
@@ -55,7 +57,8 @@ beforeEach(async () => {
   vi.spyOn(models, "implement").mockResolvedValue({ edits, message: "Updated the count." });
   vi.spyOn(models, "review").mockResolvedValue({ approved: true, message: "The count is correct." });
 });
-afterEach(() => {
+afterEach(async () => {
+  await closeFeedbackBoard();
   store.close();
   rmSync(root, { force: true, recursive: true });
   vi.restoreAllMocks();
@@ -130,8 +133,19 @@ it("fences each paid step to one run, one selection, and one attempt before acce
   expect(models.review).toHaveBeenCalledTimes(1);
   expect((await post({ action: "failure", stage: "publish", id })).status).toBe(200);
   expect((await cloudView(id))?.stage).toBe("publishing");
+  // The runner loses the first HTTP response after the receipt is durable.
+  await closeFeedbackBoard();
   expect((await post(published)).status).toBe(200);
+  store.close();
+  store = stores.sqliteStore(root);
+  vi.mocked(stores.getStore).mockReturnValue(store);
+  expect((await post(published, await signed())).status).toBe(200);
   expect((await post({ ...published, number: 43 })).status).toBe(409);
+  expect((await post({ ...published, id: "itm_0000000000000000" })).status).toBe(409);
+  expect((await post(published, await signed({ run_id: "124" }))).status).toBe(409);
+  expect((await post(published, await signed({ run_attempt: "2" }))).status).toBe(409);
+  expect((await post(published, await signed({ workflow_sha: other, sha: other }))).status).toBe(409);
+  expect((await cloudView(id))?.messages.filter(m => m.text.startsWith("Opened draft PR"))).toHaveLength(1);
   expect(await cloudView(id)).toMatchObject({ stage: "draft", draftUrl: "https://github.com/keejkrej/deputy/pull/42" });
 });
 
@@ -155,4 +169,30 @@ it("releases a stale base only at publication and ignores late draft receipts", 
   expect((await post(stale)).status).toBe(200);
   expect((await cloudView(id))?.stage).toBe("attention");
   expect((await post({ action: "published", id, number: 42 })).status).toBe(409);
+});
+
+it.each(["postProgress", "settleTask"] as const)("acknowledges a committed receipt while Board %s is unavailable", async method => {
+  const id = await claim();
+  await post({ action: "plan", id, paths: [path] });
+  await post({ action: "implement", id, files });
+  await post({ action: "review", id, diff, tests: "Passed", passed: true });
+  const published = { action: "published", id, number: 42 };
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "paused");
+  const broken = vi.spyOn(tasks, method).mockRejectedValue(new Error("Board unavailable"));
+  expect((await post(published)).status).toBe(200);
+  expect((await post(published, await signed())).status).toBe(200);
+  expect((await post({ ...published, number: 43 })).status).toBe(409);
+  expect((await post(published, await signed({ run_attempt: "2" }))).status).toBe(409);
+  expect(await cloudView(id)).toMatchObject({ stage: "draft", draftUrl: "https://github.com/keejkrej/deputy/pull/42" });
+  expect(broken).toHaveBeenCalled();
+  broken.mockRestore();
+  await closeFeedbackBoard();
+  store.close();
+  store = stores.sqliteStore(root);
+  vi.mocked(stores.getStore).mockReturnValue(store);
+  await reconcileCloud();
+  await reconcileCloud();
+  expect((await tasks.readProgress(id)).filter(m => m.role === "Publisher")).toHaveLength(1);
+  expect((await cloudView(id))?.messages.filter(m => m.role === "Publisher")).toHaveLength(1);
+  expect(models.review).toHaveBeenCalledTimes(1);
 });

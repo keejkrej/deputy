@@ -1,5 +1,5 @@
 import {
-  appendFeedback, closeFeedback, getFeedback, linkFeedback, listFeedback, type Feedback,
+  appendFeedback, closeFeedback, getFeedback, linkFeedback, listFeedback, listFeedbackPage, type Feedback,
 } from "./factory-board";
 import { createItem, getItem, isLaunchedThread, trackedRuns, updateItem, type Item } from "./items";
 import { getStore, mapLimit } from "./store";
@@ -34,7 +34,12 @@ async function project(feedback: Feedback): Promise<FactoryItem> {
 }
 
 export async function listFactory(limit?: number) {
-  return mapLimit((await listFeedback()).slice(0, limit), project);
+  return limit === undefined ? mapLimit(await listFeedback(), project) : (await listFactoryPage(limit)).items;
+}
+
+export async function listFactoryPage(limit: number, before?: string) {
+  const { items, older } = await listFeedbackPage(limit, before);
+  return { items: await mapLimit(items, project), older };
 }
 
 export async function getFactory(id: string) {

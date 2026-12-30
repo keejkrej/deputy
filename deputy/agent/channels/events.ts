@@ -1,7 +1,9 @@
 import { defineChannel, POST } from "eve/channels";
+import { turn } from "eve/events";
+import { isScheduleAuth } from "eve/schedules";
 
 import { readBody } from "../lib/broker/body";
-import { confirmedSessionId, ingest, dryRun, type SessionStarter } from "../lib/broker/broker";
+import { bindDigest, dryRun, ingest, isDigestSource, settleDigest, type SessionStarter } from "../lib/broker/broker";
 import { catalog } from "../lib/broker/catalog";
 import { EnvelopeError } from "../lib/broker/envelope";
 import { ingestToken } from "../lib/broker/ingest-auth";
@@ -12,7 +14,7 @@ import { rememberWorkSession } from "../lib/owner-sessions";
 import { getStore } from "../lib/store";
 
 export interface SessionTarget {
-  /** Channel address of the session, e.g. `item:itm_…` or `digest:2026-12-17`. */
+  /** Channel address of the session, e.g. `item:itm_…` or `digest:2026-12-17:…`. */
   readonly address: string;
 }
 
@@ -52,6 +54,18 @@ export default defineChannel<undefined, void, SessionTarget>({
     async "session.started"(_event, ctx) {
       await rememberWorkSession(ctx.session.id);
     },
+    async "delivery.admitted"({ data }, ctx) {
+      const address = ctx.channel.continuation?.token;
+      if (address?.startsWith("digest:") && isDigestSource(data)) {
+        await bindDigest(getStore(), address, { sessionId: ctx.session.id, deliveryId: data.deliveryId });
+      }
+    },
+    async "delivery.settled"({ data }, ctx) {
+      if (ctx.channel.continuation?.token.startsWith("digest:")) {
+        const turnOutcome = data.turnId && turn(ctx.view, data.turnId)?.outcome;
+        await settleDigest(getStore(), { sessionId: ctx.session.id, deliveryId: data.deliveryId }, { outcome: data.outcome, turnOutcome });
+      }
+    },
   },
   routes: [
     POST("/eve/v1/events/:source", async (request, { from, params }) => {
@@ -59,12 +73,10 @@ export default defineChannel<undefined, void, SessionTarget>({
       const denied = checkBearer(request, source);
       if (denied) return denied;
       const startSession: SessionStarter = async (address, message, options) => {
-        const { confirm: _confirm, awaitTurnMs: _awaitTurnMs, ...sendOptions } = options;
-        const delivery = await from(address).send(message, {
-          ...sendOptions,
+        return from(address).send(message, {
+          ...options,
           auth: { authenticator: INGEST_AUTHENTICATOR, principalType: "service", principalId: `ingest:${source}`, attributes: {} },
         });
-        return confirmedSessionId(delivery, options);
       };
       try {
         const body = await readJson(request);
@@ -96,6 +108,16 @@ export default defineChannel<undefined, void, SessionTarget>({
   ],
 
   async receive({ message, target, ...send }, { from }) {
-    return from(target.address).send(message, send);
+    const channel = from(target.address);
+    if (target.address.startsWith("digest:") && isScheduleAuth(send.auth)) {
+      // create() claims the address without starting a turn. Save the session before
+      // sending so recovery can still find the delivery if the sender never returns.
+      const { session } = await channel.create({ auth: send.auth });
+      if (!await bindDigest(getStore(), target.address, { sessionId: session.id })) {
+        throw new Error("Digest no longer owns its queue claim");
+      }
+      return session.send(message, send);
+    }
+    return channel.send(message, send);
   },
 });

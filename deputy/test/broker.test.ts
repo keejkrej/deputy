@@ -2,16 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   composeDigest,
-  confirmedSessionId,
-  DuplicateDeliveryError,
+  settleDigest,
   dryRun,
   flushBatches,
   followUpsDue,
   ingest,
   localDate,
   runFollowUps,
-  TurnIncompleteError,
-  DIGEST_TURN_WAIT_MS,
   INBOX_PREFIX,
   type BrokerDeps,
   type InboxEntry,
@@ -38,6 +35,12 @@ function setup(start = "2026-12-17T10:00:00Z") {
     clock.now = new Date(clock.now.getTime() + minutes * 60_000);
   };
   return { store, deps, calls: starter.calls, advance, clock };
+}
+
+async function completeDigest(deps: BrokerDeps) {
+  const result = await composeDigest(deps, "Europe/Berlin");
+  if (!result.skipped) await settleDigest(deps.store, result, { outcome: "handled", turnOutcome: "completed" }, deps.now?.());
+  return result;
 }
 
 describe("envelope", () => {
@@ -141,13 +144,13 @@ describe("batch and digest routing", () => {
     expect(result).toMatchObject({ status: "accepted", trigger: null, deliver: "digest", notify: "digest" });
     expect(await store.list("queue/digest/")).toHaveLength(1);
 
-    const digest = await composeDigest(deps, "Europe/Berlin");
+    const digest = await completeDigest(deps);
     expect(digest).toMatchObject({ skipped: false, date: "2026-12-17", events: 1, openItems: 0 });
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.address).toBe("digest:2026-12-17");
+    expect(calls[0]!.address).toBe(calls[0]!.idempotencyKey);
     expect(calls[0]!.message).toContain("Standup");
     expect(await store.list("queue/digest/")).toEqual([]);
-    expect(await composeDigest(deps, "Europe/Berlin")).toEqual({ skipped: true, date: "2026-12-17" });
+    expect(await completeDigest(deps)).toEqual({ skipped: true, date: "2026-12-17" });
   });
 
   it("drops unmatched calendar events instead of filling the digest, and logs every event in the inbox", async () => {
@@ -161,7 +164,7 @@ describe("batch and digest routing", () => {
       ["calendar", "dropped", null],
       ["notes", "digest", null],
     ]);
-    expect(await composeDigest(deps, "Europe/Berlin")).toMatchObject({ skipped: false, events: 1 });
+    expect(await completeDigest(deps)).toMatchObject({ skipped: false, events: 1 });
     expect(calls[0]!.message).not.toContain("Standup");
   });
 
@@ -357,11 +360,11 @@ describe("digest caps", () => {
     advance(1);
     await ingest("notes", { id: "second", type: "note", data }, deps);
 
-    expect(await composeDigest(deps, "Europe/Berlin")).toMatchObject({ skipped: false, events: 1 });
+    expect(await completeDigest(deps)).toMatchObject({ skipped: false, events: 1 });
     expect(calls[0]!.message).toContain('"first"');
     expect(calls[0]!.message).not.toContain('"second"');
     expect(await store.list("queue/digest/")).toHaveLength(1);
-    expect(await composeDigest(deps, "Europe/Berlin")).toMatchObject({ skipped: false, events: 1 });
+    expect(await completeDigest(deps)).toMatchObject({ skipped: false, events: 1 });
     expect(calls[1]!.message).toContain('"second"');
     expect(calls[0]!.idempotencyKey).not.toBe(calls[1]!.idempotencyKey);
     expect(await store.list("queue/digest/")).toEqual([]);
@@ -373,7 +376,7 @@ describe("digest caps", () => {
     await ingest("notes", { id: "too-wide", type: "note", subject: "Large note", data }, deps);
     advance(1);
     await ingest("notes", { id: "small-note", type: "note" }, deps);
-    expect(await composeDigest(deps, "Europe/Berlin")).toMatchObject({ skipped: false, events: 2 });
+    expect(await completeDigest(deps)).toMatchObject({ skipped: false, events: 2 });
     expect(calls[0]!.message).toContain('"truncated":true');
     expect(calls[0]!.message).toContain('"too-wide"');
     expect(calls[0]!.message).toContain('"Large note"');
@@ -386,7 +389,7 @@ describe("digest caps", () => {
   it("includes at most 50 events per digest and keeps the rest queued", async () => {
     const { deps, calls, store } = setup("2026-12-17T07:00:00Z");
     for (let i = 0; i < 55; i++) await ingest("notes", { id: `c${i}`, type: "note.created", subject: `S${i}` }, deps);
-    const digest = await composeDigest(deps, "Europe/Berlin");
+    const digest = await completeDigest(deps);
     expect(digest).toMatchObject({ skipped: false, events: 50 });
     expect(await store.list("queue/digest/")).toHaveLength(5);
     expect(calls).toHaveLength(1);
@@ -397,107 +400,28 @@ describe("digest idempotency", () => {
   it("keys the digest session by its events, so a second digest the same day is delivered", async () => {
     const { deps, calls, store } = setup("2026-12-17T07:00:00Z");
     await ingest("notes", { id: "a", type: "note.created", subject: "A" }, deps);
-    const first = await composeDigest(deps, "Europe/Berlin");
+    const first = await completeDigest(deps);
     expect(first).toMatchObject({ skipped: false, events: 1 });
     await ingest("notes", { id: "b", type: "note.created", subject: "B" }, deps);
-    const second = await composeDigest(deps, "Europe/Berlin");
+    const second = await completeDigest(deps);
     expect(second).toMatchObject({ skipped: false, events: 1 });
     expect(calls).toHaveLength(2);
     expect(calls[0]!.idempotencyKey).toMatch(/^digest:2026-12-17:[0-9a-f]{16}$/);
     expect(calls[1]!.idempotencyKey).not.toBe(calls[0]!.idempotencyKey);
-    expect(calls.every((call) => call.confirm === true)).toBe(true);
+    expect(first).toMatchObject({ sessionId: "ses_1" });
+    expect(second).toMatchObject({ sessionId: "ses_2" });
     expect(calls[1]!.message).toContain('"B"');
     expect(await store.list("queue/digest/")).toEqual([]);
   });
 
-  it("leaves events queued if the digest receipt cannot be persisted", async () => {
+  it("keeps the queued events and releases the claim if Eve cannot start a session", async () => {
     const { deps, store } = setup();
     await ingest("notes", { id: "n1", type: "note" }, deps);
-    const broken = {
-      ...store,
-      put: async <T>(key: string, value: T, options?: Parameters<typeof store.put>[2]) => {
-        if (key === "digest/latest") throw new Error("receipt unavailable");
-        return store.put(key, value, options);
-      },
-    };
-    await expect(composeDigest({ ...deps, store: broken }, "Europe/Berlin")).rejects.toThrow("receipt unavailable");
-    expect(await store.list("queue/digest/")).toHaveLength(1);
-  });
-
-  it("keeps the queued events when eve ignores the send as a duplicate", async () => {
-    const { deps, store } = setup("2026-12-17T07:00:00Z");
-    await ingest("notes", { id: "a", type: "note.created", subject: "A" }, deps);
-    const ignoring: BrokerDeps = {
-      ...deps,
-      startSession: async (_address, _message, options) => {
-        throw new DuplicateDeliveryError(options.idempotencyKey, "ignored");
-      },
-    };
-    expect(await composeDigest(ignoring, "Europe/Berlin")).toMatchObject({ skipped: true, duplicate: true, events: 1 });
-    expect(await store.list("queue/digest/")).toHaveLength(1);
-    // A failed send keeps them too.
     const failing: BrokerDeps = { ...deps, startSession: async () => Promise.reject(new Error("network")) };
     await expect(composeDigest(failing, "Europe/Berlin")).rejects.toThrow("network");
     expect(await store.list("queue/digest/")).toHaveLength(1);
-  });
-
-  it("keeps the queued events when the digest turn fails or is still running, until a turn completes", async () => {
-    const { deps, store, calls } = setup("2026-12-17T07:00:00Z");
-    await ingest("notes", { id: "a", type: "note.created", subject: "A" }, deps);
-    const withOutcome = (outcome: string): BrokerDeps => ({
-      ...deps,
-      startSession: async (address, message, options) => {
-        calls.push({ address, message, ...options });
-        if (outcome !== "handled") throw new TurnIncompleteError("ses_digest", outcome);
-        return "ses_digest";
-      },
-    });
-    expect(await composeDigest(withOutcome("failed"), "Europe/Berlin")).toMatchObject({ skipped: false, kept: true, outcome: "failed", events: 1 });
-    expect(await store.list("queue/digest/")).toHaveLength(1);
-    expect(await composeDigest(withOutcome("running"), "Europe/Berlin")).toMatchObject({ kept: true, outcome: "running" });
-    expect(await store.list("queue/digest/")).toHaveLength(1);
-    // The digest asks to wait for the turn, not just its admission.
-    expect(calls.every((call) => call.confirm === true && call.awaitTurnMs === DIGEST_TURN_WAIT_MS)).toBe(true);
-    // The next day's digest shows the kept event again and clears it once the turn completes.
-    const nextDay = { ...withOutcome("handled"), now: () => new Date("2026-12-18T07:00:00Z") };
-    expect(await composeDigest(nextDay, "Europe/Berlin")).toMatchObject({ skipped: false, events: 1, date: "2026-12-18" });
-    expect(calls.at(-1)!.message).toContain('"A"');
-    expect(await store.list("queue/digest/")).toEqual([]);
-  });
-
-  it("with awaitTurnMs, confirms only a turn that completed", async () => {
-    const receipt = (outcome: string | null) => ({
-      sessionId: "ses_x",
-      result: ({ signal }: { signal?: AbortSignal } = {}) =>
-        outcome === null
-          ? new Promise<{ outcome: string }>((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)))
-          : Promise.resolve({ outcome }),
-    });
-    const options = { idempotencyKey: "k", confirm: true, awaitTurnMs: 20 };
-    for (const outcome of ["handled", "applied", "awaiting-input"]) expect(await confirmedSessionId(receipt(outcome), options, 10)).toBe("ses_x");
-    await expect(confirmedSessionId(receipt("failed"), options, 10)).rejects.toMatchObject({ name: "TurnIncompleteError", outcome: "failed", sessionId: "ses_x" });
-    await expect(confirmedSessionId(receipt(null), options, 10)).rejects.toMatchObject({ name: "TurnIncompleteError", outcome: "running" });
-    await expect(confirmedSessionId(receipt("ignored"), options, 10)).rejects.toBeInstanceOf(DuplicateDeliveryError);
-    // Without awaitTurnMs a failed outcome after admission still counts as taken (event sessions).
-    expect(await confirmedSessionId(receipt("failed"), { idempotencyKey: "k", confirm: true }, 10)).toBe("ses_x");
-  });
-
-  it("confirms a send only when eve did not settle it as ignored or refused", async () => {
-    const receipt = (outcome: string | null) => ({
-      sessionId: "ses_x",
-      result: ({ signal }: { signal?: AbortSignal } = {}) =>
-        outcome === null
-          ? new Promise<{ outcome: string }>((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)))
-          : Promise.resolve({ outcome }),
-    });
-    const options = { idempotencyKey: "k", confirm: true };
-    expect(await confirmedSessionId(receipt("ignored"), { idempotencyKey: "k" })).toBe("ses_x"); // not asked to confirm
-    await expect(confirmedSessionId(receipt("ignored"), options)).rejects.toBeInstanceOf(DuplicateDeliveryError);
-    await expect(confirmedSessionId(receipt("refused"), options)).rejects.toBeInstanceOf(DuplicateDeliveryError);
-    expect(await confirmedSessionId(receipt("handled"), options)).toBe("ses_x");
-    expect(await confirmedSessionId(receipt(null), options, 20)).toBe("ses_x"); // still running: taken
-    const broken = { sessionId: "ses_x", result: () => Promise.reject(new Error("stream failed")) };
-    await expect(confirmedSessionId(broken, options)).rejects.toThrow("stream failed");
+    expect(await store.get("digest/pending")).toBeNull();
+    expect(await completeDigest(deps)).toMatchObject({ skipped: false, events: 1 });
   });
 });
 

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { getFeedback, postFeedback, FeedbackInputError } from "../../../../../agent/lib/factory-board";
 import { cloudEnabled, cloudView, enqueueCloud } from "../../../../../agent/lib/cloud-queue";
+import { admitFeedback } from "../../../../../agent/lib/cloud-intake";
 import { readSmallBody } from "../../../lib/auth";
 import { hasOwnerSession, isTrustedOrigin } from "../../../lib/owner";
 
@@ -33,7 +34,7 @@ export async function POST(request: Request) {
     if (input.submitToCloud && !cloudEnabled()) return reply(412);
     const { feedback: saved, queue } = await postFeedback(input, !!input.submitToCloud);
     if (saved.status === "done" || saved.status === "dismissed") return reply(409);
-    if (input.submitToCloud && !(queue && await enqueueCloud(saved))) {
+    if (input.submitToCloud && !(queue && await admitFeedback(saved.id))) {
       const current = await cloudView(saved.id);
       return Response.json({
         status: "unqueued", canQueue: saved.status === "open" && (!current || current.stage === "attention"),

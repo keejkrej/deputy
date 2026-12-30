@@ -47,18 +47,20 @@ Open **Dashboard → Feedback** or tell Deputy what slowed you down. For example
 
 **Cloud work publishes code to a public repository.** Use only feedback safe to make public. Choose **Submit to cloud** to report a bug or feature. Include an example and the expected behavior. Open **Agent conversation** on the report to see handoffs, checks and questions as they arrive. A placeholder such as “test” prompts for details without starting a coding job.
 
-The [owner form](apps/web/app/api/feedback/route.ts) sends `submitToCloud: true` only for **Submit to cloud**. Choose **Save only** to keep a report on the private board. **Save feedback** on an older form or with cloud work disabled also saves without queuing a job. Deputy never queues previous reports or chat observations on its own. Submitting the same title and details again reuses the thread and cannot start a second job. Check its status and choose **Run in cloud** for an eligible older report. If the thread is closed, describe what changed in a new report.
+The [owner form](apps/web/app/api/feedback/route.ts) sends `submitToCloud: true` only for **Submit to cloud**. Choose **Save only** to keep a report on the private board. **Save feedback** on an older form or with cloud work disabled also saves without queuing a job. If an explicit cloud submission is interrupted, Eve recovers it from the private board. Saved-only reports and chat observations stay off the queue until you request a run. Submitting the same title and details again reuses the thread and cannot start a second job. Check its status and choose **Run in cloud** for an eligible older report. If the thread is closed, describe what changed in a new report.
 
 **T3 Code.** Choose **Ask T3 in chat** and send the editable message, or ask Deputy directly to use T3. Preparing the proposal reserves the issue for T3 if the cloud worker hasn't claimed it. Check the target, task and mode before approving. Every start and follow-up still needs your approval and uses a connected subscription. Deputy follows the confirmed run. A completed run or draft PR leaves verification, merge and deployment to you.
 
 #### Cloud factory setup and limits
 
-This adapts [Eve Board Factory](https://github.com/vercel/eve/tree/main/apps/templates/eve-board-factory-template) to the [private Board](agent/lib/factory-board.ts) on Railway. There is no general Board sync to GitHub or Slack. The cloud path works while your devices are offline.
+This adapts [Eve Board Factory](https://github.com/vercel/eve/tree/main/apps/templates/eve-board-factory-template) to the [private Board](agent/lib/factory-board.ts) on Railway. Private [Board tasks](agent/lib/factory-tasks.ts) track triage, implementation, checks, review and publication. There is no general Board sync to GitHub or Slack. The cloud path works while your devices are offline.
 
-1. Enable the [Deputy model](#deputy-models) and set `DEPUTY_CLOUD_FACTORY=1` on the owner-configured Railway service. Leave it unset to disable cloud intake and processing.
+1. If upgrading an existing queue, follow [the migration and rollback guide](docs/factory.md) first. Enable the [Deputy model](#deputy-models) and set `DEPUTY_CLOUD_FACTORY=1` on the owner-configured Railway service. Leave it unset to disable cloud intake and processing.
 2. The [workflow](../.github/workflows/deputy-factory.yml) and [identity checks](apps/web/lib/github-workflow.ts) are pinned to this public repository and its main branch. A fork needs its own audited repository bindings. Set the Actions repository secret `DEPUTY_FACTORY_URL` to the HTTPS origin of your Deputy deployment, without a path. GitHub authenticates with a short-lived OIDC identity. Keep model keys in Deputy.
 3. Enable Actions and **Allow GitHub Actions to create and approve pull requests**. The workflow only creates draft PRs. Protect the main branch and review any changes to the workflow and runner before merging.
 4. Use **Run workflow** with `self_test` checked to verify identity and run the offline suite on unchanged source. This claims no feedback, sends no model prompt and publishes nothing. `modelReady` reports whether Deputy could load a configured model. An unchecked manual run can pick up real work.
+
+**New starts.** With cloud work enabled, `DEPUTY_FACTORY_DISPATCH=paused` accepts submissions and repairs the queue without starting new work. Use `triage` for new triage only. Set `active` or leave the mode unset to allow both triage and runner claims. Existing jobs can finish in all three modes.
 
 **Timing and cost.** Eve [checks for one report](agent/schedules/cloud-factory.ts) every minute. A GitHub-hosted runner checks for one actionable report every ten minutes. GitHub can delay runs. The [queue](agent/lib/cloud-queue.ts) allows five triage starts and, separately, five runner claims per UTC day. Manual retries count. Reports above either limit wait in their current queue until the next UTC day. A delayed job can start triage one day and use a runner slot the next.
 
@@ -259,7 +261,10 @@ Create a [Slack app](https://api.slack.com/apps) in one workspace. Set `SLACK_TE
 
 Install the app even if you only enabled incoming tasks. Deploy variable changes, then check **Dashboard → Slack**. Configured means the settings are present. Test incoming tasks by sending a short text DM to the app from the owner account. Only signed owner DMs in the chosen workspace are accepted. Bot messages, edits and channel posts are ignored.
 
-A minute job drains queued messages and sends up to one owner alert per run. It retries failures up to eight attempts with backoff. Check the dashboard and Railway logs for delivery errors. A network timeout after Slack accepted an alert can cause a duplicate. The dashboard remains the place to check work if Slack is unavailable.
+With `eve start`, a minute job drains incoming messages and checks for pending alerts. On Railway, [Eve Workflow](agent/lib/slack/workflow.ts) handles retry waits across restarts. It allows one owner alert attempt per minute and stops after eight attempts. The item or digest holds the delivery receipt. A lost Slack response can still cause a duplicate even when Deputy reuses the message ID. Check **Dashboard → Slack** and Railway logs for errors.
+
+Remove `SLACK_BOT_TOKEN` and redeploy to stop outgoing alerts. Pending alerts can resume if you later restore the same workspace and owner. Remove `SLACK_SIGNING_SECRET` to disable incoming tasks. Local `eve dev` does not run schedules automatically. File, Blob and older Workflow specs without rate limits use the minute job for retries.
+
 
 ## Deploying on Railway
 
@@ -398,7 +403,7 @@ If Next or Eve exits unexpectedly, the service exits so Railway can restart it. 
 | --- | --- |
 | `/data/deputy/deputy.db` | SQLite ledger, synced Hub history and reviews, encrypted preferences, model keys and provider tokens including T3 device grants, Android session digests, approval records, connection state, job queues, event IDs, item history and digest receipts |
 | `/data/deputy/factory/<owner scope>/local.db` | Private Board feedback, replies and resolution status. Threads persist independently of the 90-day closed work item retention. |
-| `/data/workflow` | Eve's local workflow database, including sessions, approvals and pending turns |
+| `/data/workflow` | Eve's local workflow database, including sessions, approvals, pending turns and Slack retry waits |
 | `/data/t3-connect` | The T3 directory sign-in, encrypted with a key derived from `DEPUTY_ENCRYPTION_KEY`. The directory client saves refreshed credentials here. |
 
 The [store](agent/lib/store.ts) retains a legacy Blob backend for installations with `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID`. The Railway launcher always uses SQLite. Setting a Blob variable does not import data.
@@ -418,7 +423,8 @@ External senders use `POST /eve/v1/events/:source` with `Authorization: Bearer <
 - Source names start with a lowercase letter or digit and permit lowercase letters, digits, hyphens and underscores up to 64 characters. A body can contain up to 256 KiB. Only `type` is required. Supply a stable provider `id` for seven-day deduplication by source and ID. Without one, the body determines the ID. See [the envelope schema](agent/lib/broker/envelope.ts).
 - Successful posts return `202` on acceptance and `200` on a duplicate. Invalid data returns `400`, an invalid token `401`, and an unconfigured source `503`.
 - [Triggers](triggers/) match in filename order. First match wins. Each YAML name matches its filename and points to a [prompt](prompts/). Rules support nested `all` and `any`, field comparisons, regexes, environment-backed values and `memory_lookup`. Delivery can be immediate, batched or deferred to the digest. Unmatched calendar events are ignored. Other unmatched sources join the digest.
-- The broker checks batches, machine health and due follow-ups every 15 minutes. At 08:00 Europe/Berlin it composes a digest if queued events or open items exist. Events that do not fit or whose digest fails stay queued. Retried deliveries can repeat. Closed items expire after 90 days.
+- The broker checks batches, machine health and due follow-ups every 15 minutes. Closed items expire after 90 days.
+- At 08:00 Europe/Berlin, the [daily digest](agent/schedules/digest.ts) runs if queued events or open items exist. Deputy records the selected events and the Eve session before sending. A slow turn can finish after the schedule returns. The matching settlement updates the dashboard and acknowledges only the events shown. After a restart, the broker checks the saved session every 15 minutes until it can reconcile the receipt. Failed, cancelled and undelivered events stay queued along with events that did not fit. If Eve's session history has expired, a later digest can repeat events.
 - [Unattended sessions](agent/lib/sessionKind.ts) retain their restrictions even when opened from the dashboard. They can use [allowlisted T3 reads](agent/lib/t3/policy.ts) and record suggestions in the ledger. They cannot start or continue T3 work, approve requests or change preferences. Only a signed-in owner chat can read thread messages. The agent has no default shell or sandbox tools.
 
 Explicit chat rules take precedence over automatic classification. To give a chat its own queue, copy [the requests trigger](triggers/requests.yaml) to `triggers/alerts.yaml`. Set `name: alerts` and replace its match with `match: { field: data.chat_id, in: { env: DEPUTY_HUB_MATCH_PRIORITY_CHATS } }`. Set `DEPUTY_HUB_MATCH_PRIORITY_CHATS` to a comma-separated list of chat IDs from **Message details** on local chats or broker receipts, outside Git. Synced imports omit these IDs. To match a participant instead, use `data.sender_id`. Keep the silent batch delivery, no enrichers and the [message review prompt](prompts/messages.md). Rebuild and restart after changing triggers.

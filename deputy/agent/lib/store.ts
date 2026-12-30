@@ -29,19 +29,27 @@ export interface PutOptions {
 export interface Store {
   /** SQLite-only local features can keep application indexes alongside the shared records. */
   readonly sqlite?: DatabaseSync;
+  /** Synchronous multi-key updates on the shared Railway volume. No I/O or awaits inside. */
+  transaction?<T>(fn: (records: TransactionRecords) => T): T;
   get<T>(key: string): Promise<StoredRecord<T> | null>;
   put<T>(key: string, value: T, options?: PutOptions): Promise<string>;
   /** Keys under a prefix. Listing may lag a write by a few seconds on Blob; `get` never does. */
   list(prefix: string): Promise<string[]>;
   /** Newest keys first, strictly below `before`. Only indexed stores support bounded listing. */
   listPage?(prefix: string, before: string | undefined, limit: number): Promise<string[]>;
-  delete(key: string): Promise<void>;
+  /** A conditional acknowledgement never removes a newer value at the same key. */
+  delete(key: string, options?: { readonly ifVersion: string }): Promise<void>;
   /**
    * Deletes expired records under a prefix, reading at most `limit` of them. Only records last
    * written at least `minAgeSeconds` ago are read (a record can't expire sooner than its TTL).
    * A record rewritten meanwhile is kept. A record that fails is counted and skipped, not thrown.
    */
   sweepExpired(prefix: string, options: SweepOptions): Promise<SweepResult>;
+}
+
+interface TransactionRecords {
+  get<T>(key: string): StoredRecord<T> | null;
+  put<T>(key: string, value: T, options?: PutOptions): string;
 }
 
 export interface SweepOptions {
@@ -187,17 +195,16 @@ export function sqliteStore(root: string): Store & { close(): void } {
     ORDER BY expires NULLS LAST, key LIMIT ?`);
   const sweep = db.prepare("DELETE FROM records WHERE key = ? AND version = ? AND expires <= ?");
   const remove = db.prepare("DELETE FROM records WHERE key = ?");
+  const acknowledge = db.prepare("DELETE FROM records WHERE key = ? AND version = ?");
 
-  return {
-    sqlite: db,
-    close: () => db.close(),
-    async get<T>(key: string) {
+  const records: TransactionRecords = {
+    get<T>(key: string) {
       assertKey(key);
       pruneExpired();
       const row = read.get(key, Date.now());
       return row ? { value: JSON.parse(String(row.value)) as T, version: String(row.version) } : null;
     },
-    async put<T>(key: string, value: T, options?: PutOptions) {
+    put<T>(key: string, value: T, options?: PutOptions) {
       assertKey(key);
       pruneExpired();
       const now = Date.now();
@@ -210,6 +217,24 @@ export function sqliteStore(root: string): Store & { close(): void } {
       if (!result.changes) throw new StoreConflictError(key);
       return version;
     },
+  };
+  return {
+    sqlite: db,
+    close: () => db.close(),
+    async get<T>(key: string) { return records.get<T>(key); },
+    async put<T>(key: string, value: T, options?: PutOptions) { return records.put(key, value, options); },
+    transaction(fn) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = fn(records);
+        if (result instanceof Promise) throw new TypeError("Store transactions must be synchronous.");
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     async list(prefix: string) {
       pruneExpired();
       return list.all(prefix, prefix + "\x7f", Date.now()).map((row) => String(row.key));
@@ -219,9 +244,10 @@ export function sqliteStore(root: string): Store & { close(): void } {
       const end = prefix + "\x7f";
       return listPage.all(prefix, before && before < end ? before : end, Date.now(), limit).map((row) => String(row.key));
     },
-    async delete(key: string) {
+    async delete(key, options) {
       assertKey(key);
-      remove.run(key);
+      if (options) acknowledge.run(key, options.ifVersion);
+      else remove.run(key);
     },
     async sweepExpired(prefix: string, options: SweepOptions) {
       const rows = candidates.all(prefix, prefix + "\x7f", writtenBefore(options), options.limit);
@@ -319,10 +345,14 @@ export function blobStore(prefix = "deputy"): Store {
       return keys;
     },
 
-    async delete(key: string) {
+    async delete(key, options) {
       assertKey(key);
-      const { del } = await blob();
-      await del(pathname(key));
+      const { del, BlobNotFoundError, BlobPreconditionFailedError } = await blob();
+      try {
+        await del(pathname(key), options && { ifMatch: options.ifVersion });
+      } catch (error) {
+        if (!options || !(error instanceof BlobPreconditionFailedError || error instanceof BlobNotFoundError)) throw error;
+      }
     },
 
     async sweepExpired(keyPrefix: string, options: SweepOptions) {
@@ -457,9 +487,12 @@ export function fileStore(root: string): Store {
 
     list: listKeys,
 
-    async delete(key: string) {
+    async delete(key, options) {
       assertKey(key);
-      await locked(key, () => rm(path(key), { force: true }));
+      await locked(key, async () => {
+        if (options && (await read(key))?.version !== options.ifVersion) return;
+        await rm(path(key), { force: true });
+      });
     },
 
     async sweepExpired(prefix: string, options: SweepOptions) {

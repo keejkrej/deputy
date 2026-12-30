@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { browserDestination, loginDestination } from "@/lib/login-destination";
+import { notifySignOut } from "./owner-reads";
 
 export function SignIn({ mode }: { readonly mode: "railway" | "token" | "unavailable" }) {
   const path = usePathname();
@@ -99,7 +100,10 @@ export function AccountControl({ android = false }: { android?: boolean }) {
         if (appOnly) {
           setAndroidActive(false);
           setPending(false);
-        } else window.location.replace("/");
+        } else {
+          try { notifySignOut(); }
+          finally { window.location.replace("/"); }
+        }
         return;
       }
     } catch {

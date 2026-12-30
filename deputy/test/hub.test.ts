@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { composeDigest, flushBatches, ingest, runDeferredEnrichments, type BrokerDeps } from "../agent/lib/broker/broker";
+import { composeDigest, flushBatches, ingest, runDeferredEnrichments, settleDigest, type BrokerDeps } from "../agent/lib/broker/broker";
 import { ENRICHERS } from "../agent/lib/broker/enrich";
 import { HubQuery, readHub } from "../agent/lib/hub";
 import { getItem } from "../agent/lib/items";
@@ -249,7 +249,8 @@ prompt: messages.md
     await flushBatches(removed);
     await ingest("calendar", { type: "event.ended", subject: "Team lunch" }, removed);
     expect((await readHub(store, { status: "queued" })).messages).toMatchObject([{ channel: "digest", delivery: "digest" }]);
-    await composeDigest(removed, "Europe/Berlin");
+    const digest = await composeDigest(removed, "Europe/Berlin");
+    if (!digest.skipped) await settleDigest(store, digest, { outcome: "handled", turnOutcome: "completed" }, deps.now?.());
     expect((await readHub(store, { status: "delivered" })).messages).toMatchObject([{ source: "whatsapp", sessionId: "ses_1" }]);
     expect((await readHub(store, { status: "dropped" })).messages).toMatchObject([{ source: "calendar", channel: "unrouted" }]);
   });

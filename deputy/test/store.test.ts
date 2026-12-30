@@ -28,7 +28,10 @@ describe("file store", () => {
     await store.put("items/b", { n: 3 });
     await store.put("machines/m", {});
     expect(await store.list("items/")).toEqual(["items/a", "items/b"]);
-    await store.delete("items/a");
+    await store.delete("items/a", { ifVersion: v1 });
+    const latest = await store.get("items/a");
+    expect(latest?.value).toEqual({ n: 2 });
+    await store.delete("items/a", { ifVersion: latest!.version });
     expect(await store.get("items/a")).toBeNull();
   });
 

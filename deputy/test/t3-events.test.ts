@@ -263,6 +263,7 @@ describe("T3 Events signed webhooks", () => {
     expect((await t.lease())?.pending).toHaveLength(1);
     await t.tick();
     expect(t.calls[0]!.idempotencyKey).toBe(t.calls[1]!.idempotencyKey);
+    expect((await getItem(t.store, "itm_1"))?.sessionId).toBe("ses_1");
     expect((await t.lease())?.pending).toEqual([]);
   });
 

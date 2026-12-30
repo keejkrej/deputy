@@ -1,10 +1,11 @@
 import { join } from "node:path";
 import type { Board, MessageView } from "@vercel/board";
+import type { LocalBackend } from "@vercel/board/backend-local";
 import { sha256 } from "./crypto";
 import { maskReviewText } from "./deputy-model";
 import { configuredOwnerScope } from "./owner-scope";
 
-const channel = "deputy/rsi";
+export const feedbackChannel = "deputy/rsi";
 const itemId = /^itm_[a-f0-9]{16}$/;
 const changed = "Feedback has changed. Check its status before continuing.";
 
@@ -32,26 +33,44 @@ function clean(value: string, limit: number) {
   return text;
 }
 
-// No HTTP listener, sync adapters, or watches. Only the authenticated app and Eve
-// use this local Board. Its SQLite file survives restarts on the Railway volume.
-async function withBoard<T>(run: (board: Board, owner: string) => Promise<T>) {
+// Board 0.87 continues local task bookkeeping after a write resolves. Keep one
+// handle per process like the ledger. Closing it per request races SQLite reads.
+type Handle = { dir: string; backend: LocalBackend; board: Board; users: number };
+let active: Handle | undefined;
+
+export async function closeFeedbackBoard() {
+  const previous = active;
+  active = undefined;
+  if (previous && !previous.users) await previous.backend.close();
+}
+
+export async function withBoard<T>(run: (board: Board, owner: string) => Promise<T>) {
   const owner = configuredOwnerScope();
   const root = process.env.DEPUTY_STORE_DIR;
   if (!owner || !root) throw new Error("Deputy's private feedback board is unavailable.");
   const { board } = await import("@vercel/board");
   const { local } = await import("@vercel/board/backend-local");
-  const backend = local({ dir: join(root, "factory", owner) });
+  const dir = join(root, "factory", owner);
+  const previous = active;
+  if (active?.dir !== dir) {
+    const backend = local({ dir });
+    active = { dir, backend, board: board({ backend }), users: 0 };
+  }
+  const handle = active;
+  handle.users++;
   try {
-    return await run(board({ backend }), owner);
+    if (previous && previous !== handle && !previous.users) await previous.backend.close();
+    return await run(handle.board, owner);
   } finally {
-    await backend.close();
+    handle.users--;
+    if (!handle.users && handle !== active) await handle.backend.close();
   }
 }
 
 function feedback(message: MessageView, replies: MessageView[] = []): Feedback {
   const { feedback: id, state: status, item } = message.labels;
   const [title, details] = message.text.split("\n");
-  if (message.channel !== channel || !itemId.test(id) || !title || !details ||
+  if (message.channel !== feedbackChannel || !itemId.test(id) || !title || !details ||
       (item !== undefined && item !== id) || ((status === "linked" || status === "done") && !item) ||
       (status !== "open" && status !== "linked" && status !== "done" && status !== "dismissed")) {
     throw new Error("Invalid feedback thread.");
@@ -69,33 +88,78 @@ export async function createFeedback(input: { title: string; details: string }) 
   return (await postFeedback(input, false)).feedback;
 }
 
-// The initial post alone can opt a report in. Reposting a historical or
-// chat-created thread must not silently authorize cloud work. The label also
-// lets a retry recover if the queue write failed after a successful post.
+function feedbackId(owner: string, text: string) {
+  return `itm_${sha256(JSON.stringify([feedbackChannel, owner, text])).slice(0, 16)}`;
+}
+
+// A current label is only a candidate. Admission also checks the original post.
+export function cloudCandidate(root: MessageView, owner: string) {
+  if (root.channel !== feedbackChannel || root.re || !root.noSync || root.deleted || root.editedAt ||
+      root.labels.cloud !== "yes" || root.labels.feedback !== feedbackId(owner, root.text)) return;
+  return feedback(root);
+}
+
+export async function cloudReport(board: Board, root: MessageView, owner: string) {
+  const report = cloudCandidate(root, owner);
+  if (!report) return;
+  // On the pinned local Board, an unedited post's revision is its creation
+  // index. Forward poll replays that event's labels. A tail read substitutes
+  // today's labels, and task creation and claims change even genuine versions.
+  if (!Number.isSafeInteger(root.revision) || root.revision < 1 || String(root.revision) !== root.id) return;
+  const { events: [first] } = await board.poll({
+    channel: feedbackChannel, after: String(root.revision - 1), wait: 0, label: { feedback: report.id },
+  });
+  const original = first?.message;
+  if (first?.type !== "message.posted" || first.cursor !== root.id || original?.id !== root.id ||
+      original.version !== root.revision || original.text !== root.text || original.labels.state !== "open" ||
+      original.labels.item !== undefined || !cloudCandidate(original, owner)) return;
+  return report;
+}
+
+// Create the report and its durable admission task in a single Board write.
+// Saves and chat observations remain plain posts, even on a later duplicate.
 export async function postFeedback(input: { title: string; details: string }, autoqueue: boolean) {
   const title = clean(input.title, 160);
   const details = clean(input.details, 2_000);
   return withBoard(async (board, owner) => {
     const text = `${title}\n${details}`;
-    const id = `itm_${sha256(JSON.stringify([channel, owner, text])).slice(0, 16)}`;
-    const labels = { feedback: id, state: "open", ...(autoqueue && { cloud: "yes" }) };
-    const root = await board.post(channel, { id, text, noSync: true, labels });
+    const id = feedbackId(owner, text);
+    const post = { id, text, noSync: true, labels: { feedback: id, state: "open", ...(autoqueue && { cloud: "yes" }) } };
+    let root;
+    try {
+      root = autoqueue ? (await board.tasks.create(feedbackChannel, post)).task : await board.post(feedbackChannel, post);
+    } catch (error) {
+      const { BoardError } = await import("@vercel/board");
+      if (!(error instanceof BoardError && error.code === "duplicate_id")) throw error;
+      root = await board.posted(id);
+    }
     const { message, replies } = await board.thread(root.id, { limit: 10 });
+    // This flag only tells the route to try admission. admitFeedback checks
+    // the original creation event before any work can enter the ledger.
     return { feedback: feedback(message, replies), queue: autoqueue && message.labels.cloud === "yes" };
   });
 }
 
+async function feedbackPage(board: Board, limit: number, before?: string) {
+  const page = await board.threads({ channel: feedbackChannel, limit, before });
+  // Board returns each page oldest first, starting with the newest page.
+  const items = page.threads.reverse().map(({ message, last, replies }) =>
+    ({ ...feedback(message, last ? [last] : []), noteCount: replies }));
+  return { items, older: page.older ?? undefined };
+}
+
+export function listFeedbackPage(limit: number, before?: string) {
+  return withBoard(board => feedbackPage(board, limit, before));
+}
+
 export async function listFeedback() {
   return withBoard(async (board) => {
-    // Board returns each page oldest first, starting with the newest page.
     const rows: Feedback[] = [];
     let before: string | undefined;
     do {
-      const page = await board.threads({ channel, limit: 100, before });
-      for (const { message, last, replies } of page.threads.reverse()) {
-        rows.push({ ...feedback(message, last ? [last] : []), noteCount: replies });
-      }
-      before = page.older ?? undefined;
+      const page = await feedbackPage(board, 100, before);
+      rows.push(...page.items);
+      before = page.older;
     } while (before);
     return rows;
   });

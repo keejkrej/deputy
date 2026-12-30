@@ -45,7 +45,10 @@ export async function deliver<T extends Job>(
 ): Promise<"sent" | "retry" | "failed" | "skipped"> {
   const job = record.value.slack;
   if (!job || job.state !== "pending" || job.dueAt > now) return "skipped";
-  const lease = { ...job, attempts: job.attempts + 1, dueAt: now + LEASE_MS };
+  // An interrupted final attempt has consumed its budget even if the reply was lost.
+  const lease: Delivery = job.attempts >= MAX_ATTEMPTS
+    ? { ...job, state: "failed" }
+    : { ...job, attempts: job.attempts + 1, dueAt: now + LEASE_MS };
   try {
     await store.put(key, { ...record.value, slack: lease }, {
       ifVersion: record.version,
@@ -55,6 +58,7 @@ export async function deliver<T extends Job>(
     if (error instanceof StoreConflictError) return "skipped";
     throw error;
   }
+  if (lease.state === "failed") return "failed";
   let state: Delivery["state"] = "sent";
   try {
     await run(job.id);
@@ -68,4 +72,30 @@ export async function deliver<T extends Job>(
     return { ...current, slack: settled };
   }, { ttlSeconds });
   return state === "pending" ? "retry" : state;
+}
+
+type Failures = { inboundFailed?: boolean; outboundFailed?: boolean };
+type Health = {
+  at: string;
+  issue: "inbound" | "outbound" | null;
+  inboundFailedAt?: string;
+  outboundFailedAt?: string;
+};
+
+/** A workflow can finish during an inbox tick. Only clear a failure for the direction that ran. */
+export async function recordSlackHealth(store: Store, update: Failures) {
+  const now = new Date(Date.now()).toISOString();
+  await updateRecord<Health>(store, "slack/health", (current) => {
+    // Older records hold the displayed failure's timestamp in `at` only.
+    const failureAt = (failed: boolean | undefined, previous: string | undefined, direction: Health["issue"]) => {
+      if (failed !== undefined) return failed ? now : undefined;
+      return previous ?? (current?.issue === direction ? current.at : undefined);
+    };
+    const inboundFailedAt = failureAt(update.inboundFailed, current?.inboundFailedAt, "inbound");
+    const outboundFailedAt = failureAt(update.outboundFailed, current?.outboundFailedAt, "outbound");
+    return {
+      inboundFailedAt, outboundFailedAt, at: inboundFailedAt ?? outboundFailedAt ?? now,
+      issue: inboundFailedAt ? "inbound" : outboundFailedAt ? "outbound" : null,
+    };
+  });
 }

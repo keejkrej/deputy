@@ -271,7 +271,9 @@ describe("private message hub", () => {
       { key, channel: "plans" }, { key, area: "personal", scope: "conversation" },
       { key: localKey, area: "personal", scope: "message" }, { key: localKey, discussionKey: localDiscussion, quiet: true },
     ]) expect((await hubReview(post("review", command))).status).toBe(400);
-    expect((await hubPin(post("pin", { conversationKey, pinned: false }))).status).toBe(403);
+    const unsupported = await hubPin(post("pin", { conversationKey, pinned: false }));
+    expect(unsupported.status).toBe(403);
+    expect(await unsupported.json()).toMatchObject({ code: "unsupported" });
     expect((await hubReview(post("review", quiet))).status).toBe(200);
     expect((await search({ ...view, visibility: "main" })).messages).toEqual([]);
     expect((await search({ ...view, visibility: "quiet" })).messages).toMatchObject([{ key, quiet: true }]);

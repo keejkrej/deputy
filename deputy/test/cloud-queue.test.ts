@@ -2,10 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { advanceCloud, claimCloud, cloudView, readCloudClaim, triageNext } from "../agent/lib/cloud-queue";
+import { advanceCloud, claimCloud, cloudView, enqueueCloud, readCloudClaim, reconcileCloud, triageNext } from "../agent/lib/cloud-queue";
 import { triageFeedback } from "../agent/lib/cloud-models";
-import { getFactory, prepareFactory, resolveFactory } from "../agent/lib/factory";
-import { createFeedback } from "../agent/lib/factory-board";
+import { getFactory, listFactoryPage, prepareFactory, resolveFactory } from "../agent/lib/factory";
+import { closeFeedbackBoard, createFeedback, withBoard } from "../agent/lib/factory-board";
+import * as tasks from "../agent/lib/factory-tasks";
+import { configuredOwnerScope } from "../agent/lib/owner-scope";
 import * as stores from "../agent/lib/store";
 import { POST } from "../apps/web/app/api/feedback/route";
 import { ownerAuth, ownerCookie } from "../apps/web/lib/owner";
@@ -25,13 +27,15 @@ beforeEach(() => {
   vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "test-owner");
   vi.stubEnv("DEPUTY_SESSION_SECRET", "s".repeat(32));
   vi.stubEnv("DEPUTY_CLOUD_FACTORY", "1");
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", undefined);
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Unexpected request")));
   store = stores.sqliteStore(root);
   vi.spyOn(stores, "getStore").mockReturnValue(store);
   triage.mockReset().mockResolvedValue({ actionable: true, summary: "Verify keyboard positioning." });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await closeFeedbackBoard();
   store.close();
   rmSync(root, { force: true, recursive: true });
   vi.restoreAllMocks();
@@ -75,9 +79,7 @@ it("only queues new owner reports or explicit requests, even on duplicate post a
   expect(triage).not.toHaveBeenCalled();
   expect(await submit({ action: "queue", id })).toBe(204);
   expect(await submit({ action: "queue", id })).toBe(409);
-  store.close();
-  store = stores.sqliteStore(root);
-  vi.mocked(stores.getStore).mockReturnValue(store);
+  await restart();
   vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "other-owner");
   await triageNext();
   expect(triage).not.toHaveBeenCalled();
@@ -159,6 +161,42 @@ it("limits paid attempts to five per day including explicit retries", async () =
   expect(triage).toHaveBeenCalledTimes(6);
 });
 
+async function usage(kind: "triage" | "runner") {
+  const keys = await store.list("cloud-factory/");
+  const day = new Date(Date.now()).toISOString().slice(0, 10);
+  const key = keys.find(k => k.endsWith("/usage/" + kind + "/" + day));
+  return key ? (await store.get<{ count: number }>(key))!.value.count : 0;
+}
+
+it("spends only one of two remaining slots when claimants race for the same report", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  for (let n = 0; n < 3; n++) {
+    await submit({ ...report, title: "Keyboard " + n });
+    await triageNext();
+    const job = await claimCloud("prior-" + n);
+    await advanceCloud(job!.id, "prior-" + n, "plan", { phase: "attention", role: "Coder", text: "Check." });
+  }
+  await submit(report);
+  await Promise.all([triageNext(), triageNext()]);
+  const jobs = await Promise.all([claimCloud("run-a"), claimCloud("run-b")]);
+  expect(jobs.filter(Boolean)).toHaveLength(1);
+  expect(triage).toHaveBeenCalledTimes(4);
+  expect([await usage("triage"), await usage("runner")]).toEqual([4, 4]);
+  expect((await store.list("cloud-factory/")).filter(k => k.includes("/runs/"))).toHaveLength(4);
+});
+
+it("rolls back both the daily slot and the run identity if committing the claim fails", async () => {
+  const id = await ready();
+  store.sqlite!.exec(`CREATE TRIGGER reject_claim BEFORE UPDATE ON records
+    WHEN json_extract(NEW.value, '$.stage') = 'coding'
+    BEGIN SELECT RAISE(ABORT, 'claim failed'); END;`);
+  await expect(claimCloud("retry")).rejects.toThrow("claim failed");
+  store.sqlite!.exec("DROP TRIGGER reject_claim");
+  expect(await usage("runner")).toBe(0);
+  expect((await claimCloud("retry"))?.id).toBe(id);
+  expect(await usage("runner")).toBe(1);
+});
+
 it("limits delayed worker claims independently of new triage and leaves overflow queued", async () => {
   const day = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(day);
@@ -196,8 +234,9 @@ it.each(["plan", "review", "reviewing", "publish"] as const)(
   "recovers expired %s work without re-enabling cloud processing", async (phase) => {
     const id = await ready();
     await claimCloud("in-flight");
-    if (phase !== "plan") {
-      await advanceCloud(id, "in-flight", "plan", { phase, role: "Coder", text: "Working." });
+    const steps = ["plan", "planning", "implement", "implementing", "review", "reviewing", "publish"] as const;
+    for (let i = 0; i < steps.indexOf(phase); i++) {
+      await advanceCloud(id, "in-flight", steps[i], { phase: steps[i + 1], role: "Coder", text: "Working." });
     }
     vi.stubEnv("DEPUTY_CLOUD_FACTORY", undefined);
     await expect(prepareFactory(id)).rejects.toThrow("cloud");
@@ -228,4 +267,174 @@ it("retries an expired claim immediately after the dashboard reports a timeout",
   expect(queued?.stage).toBe("queued");
   expect(queued?.messages.at(-2)?.text).toContain("timed out");
   expect(triage).toHaveBeenCalledTimes(1);
+});
+
+async function restart() {
+  await closeFeedbackBoard();
+  store.close();
+  store = stores.sqliteStore(root);
+  vi.mocked(stores.getStore).mockReturnValue(store);
+}
+
+function ledger(id: string) {
+  return "cloud-factory/" + configuredOwnerScope() + "/jobs/" + id;
+}
+
+function taskRows() {
+  return withBoard(async board => (await board.tasks.list({ channel: "deputy/factory", state: "all" }))
+    .tasks.map(({ message }) => [message.labels.feedback, message.labels.step, message.task!.state]));
+}
+
+it("replays an interrupted Board write exactly once on restart, never on dashboard reads", async () => {
+  const post = tasks.postProgress;
+  vi.spyOn(tasks, "postProgress").mockImplementationOnce(async (...args) => {
+    await post(...args);
+    throw new Error("Lost response after Board persisted its copy.");
+  });
+  const saved = await createFeedback(report);
+  await expect(enqueueCloud(saved)).rejects.toThrow("Lost response");
+  await restart();
+  const prior = await store.get(ledger(saved.id));
+  const { items } = await listFactoryPage(50);
+  expect(items[0].cloud?.messages).toHaveLength(1);
+  expect(Object.keys(items[0].cloud!).sort()).toEqual(["messages", "stage"]);
+  expect(await store.get(ledger(saved.id))).toEqual(prior);
+  expect(await taskRows()).toHaveLength(0);
+  expect(await claimCloud("runner")).toBeNull();
+  expect(triage).not.toHaveBeenCalled();
+  await Promise.all([reconcileCloud(), reconcileCloud()]);
+  expect(await taskRows()).toHaveLength(5);
+  expect((await tasks.readProgress(saved.id)).length).toBe(1);
+  expect((await store.get(ledger(saved.id)))?.value).toMatchObject({ messages: [], seq: 1 });
+  await triageNext();
+  expect(triage).toHaveBeenCalledExactlyOnceWith(report);
+  expect(await usage("triage")).toBe(1);
+});
+
+it("resumes a claimed successor after losing its acknowledgement without rerunning the preceding work", async () => {
+  const id = await ready();
+  const run = "runner";
+  await claimCloud(run);
+  await expect(advanceCloud(id, run, "plan", { phase: "publish", role: "Coder", text: "Skip." })).rejects.toThrow();
+  for (const [from, phase] of [["plan", "planning"], ["planning", "implement"], ["implement", "implementing"]] as const)
+    await advanceCloud(id, run, from, { phase, role: "Coder", text: phase });
+  const claim = tasks.claimStep;
+  vi.spyOn(tasks, "claimStep").mockImplementationOnce(async (...args) => {
+    await claim(...args);
+    throw new Error("Lost claim response.");
+  });
+  const implemented = () => advanceCloud(id, run, "implementing", { phase: "review", role: "Coder", text: "Changes prepared." });
+  await expect(implemented()).rejects.toThrow("Lost claim");
+  expect(await readCloudClaim(id, run)).toBeNull();
+  await restart();
+  await reconcileCloud();
+  await reconcileCloud();
+  expect((await readCloudClaim(id, run))?.phase).toBe("review");
+  await expect(implemented()).rejects.toThrow();
+  expect((await cloudView(id))?.messages.filter(m => m.text === "Changes prepared.")).toHaveLength(1);
+  expect((await taskRows()).map(row => row[2])).toEqual(["completed", "completed", "claimed", "waiting", "waiting"]);
+  expect([await usage("triage"), await usage("runner")]).toEqual([1, 1]);
+});
+
+it("repairs only eligible legacy plans, drains existing holders and preserves uncertain publication on restart", async () => {
+  const note = { role: "Triage", text: "Previous result.", at: new Date().toISOString() };
+  const existing = async (stage: string, extra?: object) => {
+    const { id } = await createFeedback({ ...report, title: stage });
+    await store.put(ledger(id), { id, stage, queuedAt: Date.now(), messages: [note], ...extra });
+    return id;
+  };
+  const queued = await existing("queued");
+  const ready = await existing("ready", { summary: "Previous result." });
+  const uncertain = await existing("publishing", { lease: "legacy", phase: "publish", until: Date.now() - 10 });
+  const inflight = await existing("coding", { lease: "active", phase: "plan", until: Date.now() + 60_000 });
+  await existing("attention");
+  await existing("t3");
+  await restart();
+  await reconcileCloud();
+  await restart();
+  await reconcileCloud();
+  const rows = await taskRows();
+  expect(rows).toHaveLength(10);
+  expect(rows.filter(row => row[2] === "ready")).toEqual(expect.arrayContaining([
+    [queued, "triage", "ready"], [ready, "implement", "ready"],
+  ]));
+  expect(await cloudView(ready)).toEqual({ stage: "ready", messages: [note] });
+  expect((await readCloudClaim(inflight, "active"))?.phase).toBe("plan");
+  expect((await cloudView(uncertain))?.messages.at(-1)?.text).toContain("not confirmed");
+  await expect(prepareFactory(uncertain)).rejects.toThrow("cloud");
+  expect(await submit({ action: "queue", id: uncertain })).toBe(409);
+  expect([await usage("triage"), await usage("runner")]).toEqual([0, 0]);
+  expect((await claimCloud("new"))?.id).toBe(ready);
+  await triageNext();
+  expect(triage).toHaveBeenCalledExactlyOnceWith({ ...report, title: "queued" });
+  expect((await claimCloud("another"))?.id).toBe(queued);
+  expect([await usage("triage"), await usage("runner")]).toEqual([1, 2]);
+});
+
+it("repairs one bounded page per tick without starving valid work behind an orphaned plan", async () => {
+  const id = "itm_0000000000000000";
+  for (let i = 0; i < 26; i++) {
+    const key = "itm_" + i.toString(16).padStart(16, "0");
+    await store.put(ledger(key), { id: key, stage: "attention", messages: [] });
+  }
+  const pages = vi.spyOn(store, "listPage" as const);
+  const scans = vi.spyOn(store, "list");
+  await reconcileCloud();
+  expect((await store.get(ledger(id)))?.value).not.toHaveProperty("seq");
+  await reconcileCloud();
+  expect((await store.get(ledger(id)))?.value).toHaveProperty("seq", 0);
+  expect(pages).toHaveBeenCalledTimes(2);
+  expect(scans).not.toHaveBeenCalled();
+  await tasks.ensureTasks({ id: "itm_1111111111111111", attempt: "orphan" });
+  await submit(report);
+  await triageNext();
+  expect(triage).toHaveBeenCalledExactlyOnceWith(report);
+  expect(await usage("triage")).toBe(1);
+  expect(await tasks.claimReady("triage")).toBeNull();
+});
+
+it("reconciles while paused, allows triage alone and keeps existing runner receipts valid across pauses", async () => {
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "paused");
+  await submit(report);
+  await triageNext();
+  expect(await claimCloud("runner")).toBeNull();
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "unexpected");
+  await triageNext();
+  expect(triage).not.toHaveBeenCalled();
+  expect([await usage("triage"), await usage("runner")]).toEqual([0, 0]);
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "triage");
+  await triageNext();
+  expect(await claimCloud("runner")).toBeNull();
+  expect([await usage("triage"), await usage("runner")]).toEqual([1, 0]);
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "active");
+  const { id } = (await claimCloud("runner"))!;
+  vi.stubEnv("DEPUTY_FACTORY_DISPATCH", "paused");
+  expect((await readCloudClaim(id, "runner"))?.phase).toBe("plan");
+  await advanceCloud(id, "runner", "plan", { phase: "attention", role: "Coder", text: "Stopped." });
+  expect((await cloudView(id))?.stage).toBe("attention");
+  expect([await usage("triage"), await usage("runner")]).toEqual([1, 1]);
+  expect(await store.list("owner-approvals/")).toEqual([]);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("binds a workflow identity once across concurrent claims on different SQLite connections", async () => {
+  await ready();
+  await submit({ ...report, title: "Keyboard overlaps input" });
+  await triageNext();
+  const peer = stores.sqliteStore(root);
+  try {
+    const local = store.transaction!;
+    let calls = 0;
+    vi.spyOn(store, "transaction").mockImplementation(fn => (++calls % 2 ? peer.transaction! : local)(fn));
+    const claims = await Promise.all([claimCloud("same-run"), claimCloud("same-run")]);
+    expect(calls).toBe(2);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(await usage("runner")).toBe(1);
+    const second = await claimCloud("next-run");
+    expect(second?.id).toBeTruthy();
+    expect(second?.id).not.toBe(claims.find(Boolean)?.id);
+    expect(await usage("runner")).toBe(2);
+  } finally {
+    peer.close();
+  }
 });

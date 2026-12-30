@@ -39,6 +39,13 @@ async function processStep(run: string, step: z.infer<typeof input>) {
   }
   if (step.action === "claim") return ok({ id: (await claimCloud(run))?.id ?? null });
   const { id } = step;
+  // The receipt outlives the original lease. advanceCloud accepts only the
+  // publishing holder or a replay of the exact committed run, report and PR.
+  if (step.action === "published") {
+    await advanceCloud(id, run, "publish", { phase: "draft", role: "Publisher", text: `Opened draft PR #${step.number} for your review.`,
+      draftUrl: `https://github.com/keejkrej/deputy/pull/${step.number}` });
+    return ok({ ok: true });
+  }
   const job = await readCloudClaim(id, run);
   if (!job) return reject(409);
   const feedback = { title: job.title, details: job.details };
@@ -78,11 +85,6 @@ async function processStep(run: string, step: z.infer<typeof input>) {
       const { approved, message } = await review(feedback, step.diff, step.tests);
       await advance("reviewing", { phase: approved ? "publish" : "attention", role: "Reviewer", text: message });
       return ok({ approved });
-    }
-    case "published": {
-      await advance("publish", { phase: "draft", role: "Publisher", text: `Opened draft PR #${step.number} for your review.`,
-        draftUrl: `https://github.com/keejkrej/deputy/pull/${step.number}` });
-      return ok({ ok: true });
     }
     case "failure": {
       // Only a changed base detected before the first GitHub write is safe

@@ -59,6 +59,19 @@ export async function work(root, id, call, test) {
   }
 }
 
+export async function publishAndReport(data, createDraft, call) {
+  let number;
+  try {
+    number = await createDraft(data);
+  } catch (error) {
+    await call({ action: "failure", id: data.id, stage: error instanceof StaleBase ? "stale" : "publish" });
+    throw new Error("Publication failed");
+  }
+  // Only retry the receipt. The draft already exists even if both replies are lost.
+  const report = () => call({ action: "published", id: data.id, number });
+  await report().catch(report);
+}
+
 async function main() {
   const { GITHUB_REF, GITHUB_REPOSITORY, GITHUB_SHA, RUNNER_TEMP, SELF_TEST } = process.env;
   ok(GITHUB_REPOSITORY === "keejkrej/deputy" && GITHUB_REF === "refs/heads/main");
@@ -70,16 +83,7 @@ async function main() {
     const data = JSON.parse(readFileSync(receipt, "utf8"));
     rmSync(receipt);
     ok(data.base === GITHUB_SHA);
-    let number;
-    try {
-      number = await publish(data);
-    } catch (error) {
-      await post({ action: "failure", id: data.id, stage: error instanceof StaleBase ? "stale" : "publish" });
-      throw new Error("Publication failed");
-    }
-    const report = () => post({ action: "published", id: data.id, number });
-    await report().catch(report);
-    return;
+    return publishAndReport(data, publish, post);
   }
   const root = mkdtempSync(join(tmpdir(), "deputy-work-"));
   try {

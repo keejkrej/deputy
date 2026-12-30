@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { DuplicateDeliveryError, type SessionStarter } from "../agent/lib/broker/broker";
+import type { SessionStarter } from "../agent/lib/broker/broker";
 import { parseCatalog } from "../agent/lib/broker/triggers";
 import type { MemorySnapshot } from "../agent/lib/memory";
 import { fileStore } from "../agent/lib/store";
@@ -40,21 +40,15 @@ export const memory: MemorySnapshot = {
   },
 };
 
-/** Records sends. Like eve, a reused idempotency key is ignored; with `confirm` that throws. */
+/** Each send returns a distinct delivery receipt within the session at this address. */
 export function recordingStarter() {
-  const calls: { address: string; message: string; idempotencyKey: string; title: string; confirm?: boolean; awaitTurnMs?: number }[] = [];
+  const calls: { address: string; message: string; idempotencyKey: string; title: string }[] = [];
   const seen = new Map<string, string>();
-  const keys = new Set<string>();
   const startSession: SessionStarter = async (address, message, options) => {
     calls.push({ address, message, ...options });
-    const duplicate = keys.has(options.idempotencyKey);
-    keys.add(options.idempotencyKey);
-    if (duplicate && options.confirm) throw new DuplicateDeliveryError(options.idempotencyKey, "ignored");
-    const existing = seen.get(address);
-    if (existing) return existing;
-    const id = `ses_${seen.size + 1}`;
-    seen.set(address, id);
-    return id;
+    const sessionId = seen.get(address) ?? `ses_${seen.size + 1}`;
+    seen.set(address, sessionId);
+    return { sessionId, deliveryId: `delivery_${calls.length}` };
   };
   return { calls, startSession };
 }

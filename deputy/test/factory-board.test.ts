@@ -3,8 +3,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  appendFeedback, closeFeedback, createFeedback, FeedbackInputError, getFeedback, linkFeedback, listFeedback,
+  appendFeedback, closeFeedback, closeFeedbackBoard, createFeedback, FeedbackInputError, feedbackChannel, getFeedback, linkFeedback,
+  listFeedback, listFeedbackPage, withBoard,
 } from "../agent/lib/factory-board";
+
+const reads = vi.fn();
+vi.mock("@vercel/board", async importOriginal => {
+  const sdk = await importOriginal<typeof import("@vercel/board")>();
+  return { ...sdk, board(...args: Parameters<typeof sdk.board>) {
+    const board = sdk.board(...args);
+    const threads = board.threads;
+    board.threads = query => {
+      reads(query);
+      return threads(query);
+    };
+    return board;
+  } };
+});
 
 const report = { title: "Keep chat position", details: "Opening the keyboard moves the last message offscreen." };
 let dir: string;
@@ -19,15 +34,53 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await closeFeedbackBoard();
+  reads.mockClear();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   await rm(dir, { recursive: true, force: true });
 });
 
+it("keeps an active request on its own handle across owner and directory changes", async () => {
+  const saved = await createFeedback(report);
+  await withBoard(async original => {
+    vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "second-owner");
+    expect(await listFeedback()).toEqual([]);
+    vi.stubEnv("DEPUTY_OWNER_RAILWAY_USER_ID", "first-owner");
+    vi.stubEnv("DEPUTY_STORE_DIR", join(dir, "another-store"));
+    expect(await listFeedback()).toEqual([]);
+    expect((await original.posted(saved.id)).labels.feedback).toBe(saved.id);
+  });
+  vi.stubEnv("DEPUTY_STORE_DIR", dir);
+  expect(await getFeedback(saved.id)).toEqual(saved);
+});
+
+it("reads one Board page for the dashboard even with 1,000 reports and other task roots", async () => {
+  await withBoard(async board => {
+    for (let i = 0; i < 1_000; i++) {
+      await board.post(feedbackChannel, {
+        text: `Report ${i}\nDescription`, noSync: true,
+        labels: { feedback: "itm_" + String(i).padStart(16, "0"), state: "open" },
+      });
+    }
+    await board.tasks.create("deputy/factory", { text: "Check tests", noSync: true });
+  });
+  const first = await listFeedbackPage(50);
+  expect(reads).toHaveBeenCalledExactlyOnceWith({ channel: feedbackChannel, limit: 50, before: undefined });
+  expect(first.items).toHaveLength(50);
+  expect(first.items[0].title).toBe("Report 999");
+  expect(first.older).toBeTruthy();
+  const second = await listFeedbackPage(50, first.older);
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect(second.items[0].title).toBe("Report 949");
+  expect(second.items.at(-1)?.title).toBe("Report 900");
+}, 20_000);
+
 it("persists one private Board thread across independent handles and concurrent retries", async () => {
   const [first, second] = await Promise.all([
     createFeedback(report), createFeedback({ ...report, title: " Keep   chat position " }),
   ]);
+  await closeFeedbackBoard();
   expect(first).toEqual(second);
   expect(first).toMatchObject({ ...report, status: "open", id: expect.stringMatching(/^itm_[0-9a-f]{16}$/) });
   expect(await listFeedback()).toEqual([{ ...first, noteCount: 0 }]);

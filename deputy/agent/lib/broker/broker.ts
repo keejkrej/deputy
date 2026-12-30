@@ -1,3 +1,5 @@
+import type { SessionStreamEvent } from "eve/client";
+
 import { sha256 } from "../crypto";
 import { recordDigest } from "../digest";
 import { classify, isChat, type Prediction } from "../hub/classifier";
@@ -21,81 +23,17 @@ import { eventKey, normalizeEvent, type Envelope } from "./envelope";
 import { fencedJson, renderEventPage, renderTemplate } from "./render";
 import { explainMatch, findTrigger, type Catalog, type Deliver, type Notify, type Trigger } from "./triggers";
 
-/**
- * Starts or continues the agent session at a channel address; returns the session id. With
- * `confirm`, throws `DuplicateDeliveryError` when eve did not take the message (its idempotency
- * key was already used, or a hook refused it), so the caller can keep what it was about to drop.
- * With `awaitTurnMs` as well, it also waits (up to that long) for the turn to settle and throws
- * `TurnIncompleteError` unless it completed.
- */
+/** Keep Eve's receipt IDs. Admission alone doesn't confirm that a turn completed. */
+export interface DeliveryReceipt {
+  readonly sessionId: string;
+  readonly deliveryId: string;
+}
+
 export type SessionStarter = (
   address: string,
   message: string,
-  options: SessionStartOptions,
-) => Promise<string>;
-
-export interface SessionStartOptions {
-  readonly idempotencyKey: string;
-  readonly title: string;
-  readonly confirm?: boolean;
-  /** With `confirm`: wait up to this long for the turn's settlement, not just its admission. */
-  readonly awaitTurnMs?: number;
-}
-
-/** eve did not deliver the message: the idempotency key was already used, or a hook refused it. */
-export class DuplicateDeliveryError extends Error {
-  constructor(readonly idempotencyKey: string, readonly outcome: string) {
-    super(`Delivery ${idempotencyKey} was not taken (${outcome})`);
-    this.name = "DuplicateDeliveryError";
-  }
-}
-
-/**
- * eve took the message, but its turn did not complete: it failed (e.g. the model call errored),
- * or it was still running when the caller stopped waiting (`outcome: "running"`).
- */
-export class TurnIncompleteError extends Error {
-  constructor(readonly sessionId: string, readonly outcome: string) {
-    super(`The turn in ${sessionId} did not complete (${outcome})`);
-    this.name = "TurnIncompleteError";
-  }
-}
-
-/** Settlement outcomes that mean the turn ran to the end (`awaiting-input`: it finished by asking). */
-const COMPLETED_OUTCOMES: ReadonlySet<string> = new Set(["handled", "applied", "awaiting-input"]);
-
-/** The part of eve's send receipt (`Delivery`) this module reads. */
-export interface DeliveryReceipt {
-  readonly sessionId: string;
-  result(options?: { readonly signal?: AbortSignal }): Promise<{ readonly outcome: string }>;
-}
-
-/**
- * The session id of a send, confirming first when asked. eve settles a send whose idempotency
- * key it already remembers in the same commit that admits it (outcome `ignored`), so a result
- * within `waitMs` tells a duplicate apart; a delivery still running after that was taken.
- */
-export async function confirmedSessionId(
-  delivery: DeliveryReceipt,
-  options: Pick<SessionStartOptions, "idempotencyKey" | "confirm" | "awaitTurnMs">,
-  waitMs = 5_000,
-): Promise<string> {
-  if (!options.confirm) return delivery.sessionId;
-  const awaitTurn = options.awaitTurnMs !== undefined;
-  const signal = AbortSignal.timeout(awaitTurn ? Math.max(waitMs, options.awaitTurnMs ?? 0) : waitMs);
-  let outcome: string;
-  try {
-    outcome = (await delivery.result({ signal })).outcome;
-  } catch (error) {
-    if (!signal.aborted) throw error;
-    // Still running: admitted and working. Only a caller waiting for the turn treats that as unfinished.
-    if (awaitTurn) throw new TurnIncompleteError(delivery.sessionId, "running");
-    return delivery.sessionId;
-  }
-  if (outcome === "ignored" || outcome === "refused") throw new DuplicateDeliveryError(options.idempotencyKey, outcome);
-  if (awaitTurn && !COMPLETED_OUTCOMES.has(outcome)) throw new TurnIncompleteError(delivery.sessionId, outcome);
-  return delivery.sessionId;
-}
+  options: { readonly idempotencyKey: string; readonly title: string },
+) => Promise<DeliveryReceipt>;
 
 export interface BrokerDeps {
   readonly store: Store;
@@ -115,11 +53,6 @@ const UNHANDLED_RENUDGE_MS = 6 * 3_600_000;
 const MAX_NUDGES_PER_SWEEP = 10;
 const MAX_DIGEST_EVENTS = 50;
 const MAX_DIGEST_ITEMS = 50;
-/**
- * How long the digest schedule waits for the digest turn to finish before keeping its events
- * queued for the next run.
- */
-export const DIGEST_TURN_WAIT_MS = 4 * 60_000;
 
 /** An event whose enrichment is deferred (an enricher returned `{ status: "retry" }`). */
 export interface DeferredEvent {
@@ -556,7 +489,7 @@ export async function deliverItem(trigger: Trigger, events: readonly Envelope[],
 
 /** Starts an item's first session (idempotent per item) and records its id. */
 async function startItemSession(item: Item, prompt: string, deps: BrokerDeps, now: Date, note?: string): Promise<string> {
-  const sessionId = await deps.startSession(item.address, prompt, { idempotencyKey: `${item.id}:start`, title: item.title });
+  const { sessionId } = await deps.startSession(item.address, prompt, { idempotencyKey: `${item.id}:start`, title: item.title });
   await updateItem(deps.store, item.id, { sessionId, system: true, ...(note ? { note } : {}) }, now);
   return sessionId;
 }
@@ -657,23 +590,131 @@ export function localDate(now: Date, timeZone: string): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 }
 
-/**
- * One session over the digest bucket and the open items. Skips when there is nothing. At most
- * MAX_DIGEST_EVENTS events per run (oldest first); the rest wait for the next digest.
- *
- * Queued events are deleted only after the digest turn completed (outcome handled, applied or
- * awaiting-input), waiting up to DIGEST_TURN_WAIT_MS. A send eve ignores, a failed turn (e.g. the
- * model call errored) or a turn still running when the wait ends keeps them queued, so the next
- * digest shows them again: an event can appear in two digests, but none is lost.
- */
+const PENDING_DIGEST = "digest/pending";
+
+interface PendingDigest {
+  readonly address: string;
+  readonly date: string;
+  readonly startedAt: number;
+  readonly openItems: number;
+  readonly rows: readonly { key: string; version: string }[];
+  readonly sessionId?: string;
+  readonly deliveryId?: string;
+  readonly completedAt?: number;
+}
+
+/** Link before send, then fill in the delivery ID from admission or the returned receipt. */
+export async function bindDigest(store: Store, address: string, receipt: { sessionId: string; deliveryId?: string }) {
+  const { sessionId, deliveryId } = receipt;
+  const bound = await updateRecord<PendingDigest>(store, PENDING_DIGEST, (current) => {
+    if (!current || current.address !== address || current.deliveryId ||
+        (current.sessionId && current.sessionId !== sessionId)) return undefined;
+    return { ...current, sessionId, deliveryId };
+  });
+  return bound?.address === address && bound.sessionId === sessionId && (!deliveryId || bound.deliveryId === deliveryId);
+}
+
+/** Channel replay and recovery can race. Only acknowledge the exact versions in this receipt. */
+export async function settleDigest(
+  store: Store, receipt: DeliveryReceipt, result: { outcome: string; turnOutcome?: string }, now = new Date(),
+) {
+  const { sessionId, deliveryId } = receipt;
+  // Eve reports "handled" even for a failed or cancelled model turn. A pruned view
+  // with no turn outcome must wait for the full stream, never guess at success.
+  if (result.outcome === "handled" && !result.turnOutcome) return;
+  const completed = result.outcome === "handled" ? result.turnOutcome === "completed" :
+    result.outcome === "applied" || result.outcome === "awaiting-input";
+  const pending = await store.get<PendingDigest>(PENDING_DIGEST);
+  if (!pending || pending.value.sessionId !== sessionId || pending.value.deliveryId !== deliveryId) return;
+  const batch = pending.value;
+  let version = pending.version;
+  if (batch.completedAt !== undefined || completed) {
+    // Persist success before any writes to the dashboard or inbox. A partially applied
+    // settlement can then resume without reading the session again or starting another turn.
+    const completedAt = batch.completedAt ?? now.getTime();
+    if (batch.completedAt === undefined) {
+      try {
+        version = await store.put(PENDING_DIGEST, { ...batch, completedAt }, { ifVersion: version });
+      } catch (error) {
+        if (error instanceof StoreConflictError) return;
+        throw error;
+      }
+    }
+    await recordDigest(store, {
+      date: batch.date, sessionId, deliveryId, events: batch.rows.length, openItems: batch.openItems,
+    }, completedAt);
+    for (const row of batch.rows) {
+      const queued = await store.get<QueuedEvent>(row.key);
+      if (queued?.version !== row.version) continue;
+      await recordInbox(store, queued.value.event, queued.value.trigger, "digest", now, { sessionId });
+      await store.delete(row.key, { ifVersion: row.version });
+    }
+  }
+  // An unsuccessful outcome releases the claim only. Its events stay queued.
+  await store.delete(PENDING_DIGEST, { ifVersion: version });
+}
+
+type Admission = Extract<SessionStreamEvent, { type: "delivery.admitted" }>["data"];
+
+/** Fixed Session.send retains the app principal and channel but omits the schedule ID. */
+export function isDigestSource({ source, principal }: Admission) {
+  return source && "channel" in source && source.channel === "channel:events" &&
+    (!source.scheduleId || source.scheduleId === "digest") && principal?.type === "runtime" && principal.id === "eve:app";
+}
+
+type DigestFact =
+  | { type: "delivery.admitted"; data: Admission }
+  | { type: "turn.settled"; data: { turnId: string; outcome: string } }
+  | { type: "delivery.settled"; data: { deliveryId: string; turnId?: string; outcome: string } }
+  | { type: "session.ended" };
+
+/** Read one finite Eve session log, only while a digest has an outstanding receipt. */
+export async function recoverDigest(store: Store, read: (sessionId: string) => AsyncIterable<DigestFact>, now = new Date()) {
+  const pending = await store.get<PendingDigest>(PENDING_DIGEST);
+  if (!pending) return;
+  const { address, startedAt, sessionId, completedAt } = pending.value;
+  let { deliveryId } = pending.value;
+  if (sessionId && deliveryId && completedAt !== undefined) {
+    return settleDigest(store, { sessionId, deliveryId }, { outcome: "handled", turnOutcome: "completed" }, now);
+  }
+  let ended = false;
+  if (sessionId) {
+    const turns = new Map<string, string>();
+    for await (const event of read(sessionId)) {
+      if (event.type === "turn.settled") turns.set(event.data.turnId, event.data.outcome);
+      if (!deliveryId && event.type === "delivery.admitted" && isDigestSource(event.data)) {
+        deliveryId = event.data.deliveryId;
+        if (!await bindDigest(store, address, { sessionId, deliveryId })) return;
+      }
+      if (deliveryId && event.type === "delivery.settled" && event.data.deliveryId === deliveryId) {
+        const { outcome, turnId } = event.data;
+        const turnOutcome = turnId && turns.get(turnId);
+        if (outcome !== "handled" || turnOutcome) {
+          return settleDigest(store, { sessionId, deliveryId }, { outcome, turnOutcome }, now);
+        }
+      }
+      if (event.type === "session.ended") ended = true;
+    }
+  }
+  // A crash before send can leave an empty reservation. Never time out an admitted turn.
+  if (ended || (!deliveryId && now.getTime() - startedAt >= 3_600_000)) {
+    if (deliveryId && sessionId) return settleDigest(store, { sessionId, deliveryId }, { outcome: "failed" }, now);
+    await store.delete(PENDING_DIGEST, { ifVersion: pending.version });
+  }
+}
+
+/** Submit one bounded page. The events channel settles it asynchronously, even after restart. */
 export async function composeDigest(deps: BrokerDeps, timeZone: string) {
   const now = nowOf(deps);
   const date = localDate(now, timeZone);
+  if (await deps.store.get(PENDING_DIGEST)) return { skipped: true as const, date, pending: true };
   const allKeys = await deps.store.list("queue/digest/");
   const records = await mapLimit(allKeys, (k) => deps.store.get<QueuedEvent>(k));
   const candidates = allKeys
-    .map((key, index) => ({ key, entry: records[index]?.value }))
-    .filter((pair): pair is { key: string; entry: QueuedEvent } => pair.entry !== undefined)
+    .flatMap((key, index) => {
+      const record = records[index];
+      return record ? [{ key, entry: record.value, version: record.version }] : [];
+    })
     .sort((a, b) => a.entry.enqueuedAt.localeCompare(b.entry.enqueuedAt))
     .slice(0, MAX_DIGEST_EVENTS);
   const page = renderEventPage(candidates.map(({ entry }) => entry.event), 1_500);
@@ -692,34 +733,28 @@ export async function composeDigest(deps: BrokerDeps, timeZone: string) {
       fencedJson(compactJson(shownItems, 30_000)) +
       (open.length > shownItems.length ? `\n(${open.length - shownItems.length} older open items not shown; use items_list)` : ""),
   });
-  // The key names this exact set of events: a second digest the same day (the rest of a capped
-  // queue, a manual run) is a new delivery, and only a retry of the same set is a duplicate.
-  const eventsHash = sha256(queued.map(({ key }) => key).sort().join("\n")).slice(0, 16);
-  const idempotencyKey = `digest:${date}:${eventsHash}`;
-  let sessionId: string;
+  const rows = queued.map(({ key, version }) => ({ key, version }));
+  const address = `digest:${date}:${sha256(JSON.stringify(rows)).slice(0, 16)}`;
+  const batch: PendingDigest = { address, rows, date, openItems: open.length, startedAt: now.getTime() };
+  let version: string;
   try {
-    sessionId = await deps.startSession(`digest:${date}`, prompt, {
-      idempotencyKey,
-      title: `Daily digest ${date}`,
-      confirm: true,
-      awaitTurnMs: DIGEST_TURN_WAIT_MS,
-    });
+    version = await deps.store.put(PENDING_DIGEST, batch, { ifAbsent: true });
   } catch (error) {
-    // Not delivered by this send: keep the events queued for the next digest.
-    if (error instanceof DuplicateDeliveryError) return { skipped: true as const, date, duplicate: true as const, events: queued.length };
-    // Delivered, but the turn failed or is still running: keep them queued too (they may repeat, never vanish).
-    if (error instanceof TurnIncompleteError) {
-      return { skipped: false as const, date, sessionId: error.sessionId, events: queued.length, kept: true as const, outcome: error.outcome };
-    }
+    if (error instanceof StoreConflictError) return { skipped: true as const, date, pending: true };
     throw error;
   }
-  // Persist the dashboard receipt and owner notification before acknowledging any events.
-  await recordDigest(deps.store, { date, sessionId, events: queued.length, openItems: open.length }, now.getTime());
-  for (const { key, entry } of queued) {
-    await recordInbox(deps.store, entry.event, entry.trigger, "digest", now, { sessionId });
-    await deps.store.delete(key);
+  try {
+    const { sessionId, deliveryId } = await deps.startSession(address, prompt, {
+      idempotencyKey: address, title: `Daily digest ${date}`,
+    });
+    await bindDigest(deps.store, address, { sessionId, deliveryId });
+    return { skipped: false as const, date, sessionId, deliveryId, events: queued.length, openItems: open.length };
+  } catch (error) {
+    // An unlinked claim never reached send. Once the events channel linked the session,
+    // a lost reply is ambiguous and recovery must check the original session first.
+    await deps.store.delete(PENDING_DIGEST, { ifVersion: version });
+    throw error;
   }
-  return { skipped: false as const, date, sessionId, events: queued.length, openItems: open.length };
 }
 
 export type FollowUpReason = "lost_delivery" | "unhandled" | "follow_up" | "stale";
@@ -781,7 +816,7 @@ export async function runFollowUps(deps: BrokerDeps) {
         now: now.toISOString(),
         item: fencedJson({ ...summarizeItem(item), reason, history: publicHistory(item).slice(-5) }),
       });
-      const sessionId = await deps.startSession(item.address, message, {
+      const { sessionId } = await deps.startSession(item.address, message, {
         idempotencyKey: `${item.id}:nudge:${now.toISOString().slice(0, 16)}`,
         title: item.title,
       });
